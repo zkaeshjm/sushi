@@ -1,0 +1,29 @@
+define choice Tree
+    case leaf
+    case node with value as whole number and low as box of Tree and high as box of Tree
+end
+
+define make_tree with depth as whole number giving Tree
+    when depth is equal to 0
+        give back Tree.leaf
+    end
+    give back Tree.node(depth, box(make_tree(depth minus 1)), box(make_tree(depth minus 1)))
+end
+
+define total with tree as borrowed Tree giving whole number
+    inspect tree
+    case Tree.leaf
+        give back 0
+    case Tree.node(value, low, high)
+        give back value plus total(low) plus total(high)
+    end
+end
+
+define main giving nothing
+    remember acc as whole number = 0
+    repeat for each i from 0 to 199999
+        remember tree = make_tree(6)
+        set acc to acc plus total(tree)
+    end
+    show acc
+end

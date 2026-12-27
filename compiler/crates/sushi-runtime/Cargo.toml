@@ -1,0 +1,13 @@
+[package]
+name = "sushi-runtime"
+description = "Native runtime support library for compiled Sushi programs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[lints]

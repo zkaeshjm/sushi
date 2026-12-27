@@ -1,0 +1,16 @@
+define main giving nothing
+    remember total as whole number = 0
+    repeat for each i from 0 to 19999999
+        remember maybe as option of whole number = some(i)
+        when i modulo 2 is equal to 0
+            set maybe to none
+        end
+        inspect maybe
+        case some(value)
+            set total to total plus value plus 1
+        case none
+            set total to total plus i plus 2
+        end
+    end
+    show total
+end

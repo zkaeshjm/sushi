@@ -1,0 +1,56 @@
+define choice Inner
+    case blank
+    case value with x as whole number
+end
+
+define choice Middle
+    case wrap with inner as Inner
+    case two with first as Inner and second as Inner
+end
+
+define choice Outer
+    case hold with middle as Middle and extra as option of Inner
+    case gone
+end
+
+define evaluate with outer as Outer giving whole number
+    inspect moving outer
+    case Outer.hold(Middle.wrap(Inner.value(x)), extra)
+        inspect moving extra
+        case some(Inner.value(y))
+            give back x plus y
+        case some(Inner.blank)
+            give back x plus 1
+        case none
+            give back x plus 2
+        end
+    case Outer.hold(Middle.two(Inner.value(a), Inner.value(b)), some(Inner.blank))
+        give back a plus b
+    case Outer.hold(Middle.two(Inner.value(a), Inner.blank), none)
+        give back a plus 3
+    case Outer.hold(Middle.two(Inner.blank, Inner.blank), none)
+        give back 4
+    case Outer.hold(other_middle, extra)
+        give back 5
+    case Outer.gone
+        give back 0
+    end
+end
+
+define main giving nothing
+    remember total as whole number = 0
+    repeat for each i from 0 to 2999999
+        remember outer as Outer = Outer.gone
+        when i modulo 4 is equal to 0
+            set outer to Outer.hold(Middle.wrap(Inner.value(i)), some(Inner.value(2)))
+        otherwise when i modulo 4 is equal to 1
+            set outer to Outer.hold(Middle.wrap(Inner.value(i)), none)
+        otherwise when i modulo 4 is equal to 2
+            set outer to Outer.hold(Middle.two(Inner.value(i), Inner.value(3)), some(Inner.blank))
+        otherwise when i modulo 4 is equal to 3
+            set outer to Outer.hold(Middle.two(Inner.value(i), Inner.blank), none)
+        end
+        set total to total plus evaluate(outer)
+    end
+    show total
+end

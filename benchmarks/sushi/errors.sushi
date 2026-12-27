@@ -1,0 +1,37 @@
+define stage_one with value as whole number giving result of whole number or whole number
+    when value modulo 5 is equal to 0
+        give back failure(value modulo 7)
+    end
+    when value modulo 5 is equal to 1
+        give back failure(value modulo 11 plus 1)
+    end
+    give back success(value plus 2)
+end
+
+define stage_two with value as whole number giving result of whole number or whole number
+    attempt stage_one(value) as first_result
+    otherwise problem
+        give back failure(problem plus 100)
+    end
+    attempt stage_one(first_result plus 1) as second_result
+    otherwise problem
+        give back failure(problem plus 200)
+    end
+    give back success(first_result plus second_result)
+end
+
+define compute with value as whole number giving whole number
+    attempt stage_two(value) as outcome
+    otherwise problem
+        give back problem
+    end
+    give back outcome
+end
+
+define main giving nothing
+    remember total as whole number = 0
+    repeat for each i from 0 to 2999999
+        set total to total plus compute(i)
+    end
+    show total
+end

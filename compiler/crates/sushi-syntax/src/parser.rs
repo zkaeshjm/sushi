@@ -1,43 +1,46 @@
-//! Recursive-descent parser for Sushi declarations, types and statements
-//! (milestone 2.3).
+//! Recursive-descent parser for Sushi declarations, types, statements,
+//! expressions and patterns (milestone 2.4).
 //!
 //! The parser consumes the token stream from the lexer and produces an
 //! [`ast::Module`] plus diagnostics. It parses top-level declarations, generic
 //! parameters and bounds, parameters and receivers, contract and implementation
-//! headers, external declarations, the complete type grammar and structured
-//! statement blocks (including `when`, `repeat`, `inspect`, `attempt`,
-//! `within scratch region` and `unsafe`).
+//! headers, external declarations, the complete type grammar, structured
+//! statement blocks and the full expression and pattern grammars with explicit
+//! precedence and associativity.
 //!
-//! Expressions and patterns inside statements, constant initialisers and
-//! `array ... with` expressions are captured as exact byte spans, not parsed;
-//! expression and pattern syntax arrive in milestone 2.4. This boundary is
-//! deliberate: declarations, types and statement structure can be exercised
-//! and tested without pretending that expression or pattern grammar has been
-//! validated.
+//! Type, expression, pattern and statement nesting is bounded so adversarial
+//! input produces an `E0106` diagnostic instead of exhausting the stack.
+//! Expression recovery keeps the parser total and deterministic on malformed
+//! input; a small token scanner is retained only to skip over-deep expressions
+//! and block constructs during recovery.
 
 use sushi_diagnostics::{Diagnostic, DiagnosticBag, DiagnosticCode, Label, codes};
 use sushi_source::{FileId, SourceMap, Span};
 
 use crate::ast::{
-    AttemptStatement, Block, CaseDeclaration, CaseField, ChoiceDeclaration, ConstantDeclaration,
-    ContractDeclaration, ContractType, Declaration, DeclarationKind, DeferredExpression,
-    DeferredPattern, ExternalDeclaration, FieldDeclaration, FunctionDeclaration, GenericParameters,
-    Identifier, ImplementationDeclaration, ImportDeclaration, InspectCase, InspectStatement,
-    MethodDefinition, MethodParameter, MethodSignature, Module, NodeId, Parameter, QualifiedName,
-    ReceiverMode, ReceiverParameter, RememberStatement, RepeatClause, RepeatStatement,
-    SetStatement, Statement, StatementKind, StoreStatement, StructureDeclaration, TextLiteral,
-    Type, TypeKind, TypeParameter, Visibility, WhenBranch, WhenStatement,
+    Argument, AttemptStatement, BinaryOperator, Block, CaseDeclaration, CaseField,
+    ChoiceDeclaration, ClosureBody, ClosureExpression, ClosureParameter, CollectionEntry,
+    ConstantDeclaration, ContractDeclaration, ContractType, DecimalValue, Declaration,
+    DeclarationKind, Expression, ExpressionKind, ExternalDeclaration, FieldDeclaration,
+    FunctionDeclaration, GenericParameters, Identifier, ImplementationDeclaration,
+    ImportDeclaration, InspectCase, InspectStatement, Literal, MethodDefinition, MethodParameter,
+    MethodSignature, Module, NodeId, Parameter, Pattern, PatternKind, PatternLiteral, Place,
+    PlaceKind, QualifiedName, ReceiverMode, ReceiverParameter, RememberStatement, RepeatClause,
+    RepeatStatement, SetStatement, Statement, StatementKind, StoreStatement, StructureDeclaration,
+    TextLiteral, Type, TypeKind, TypeParameter, UnaryOperator, Visibility, WhenBranch,
+    WhenStatement,
 };
 use crate::lexer::{LexOutput, lex};
 use crate::token::{DocComment, Keyword, Punctuation, Token, TokenKind};
 
-/// Maximum nesting depth for recursive type syntax and deferred patterns.
-///
-/// Both the AST parser and the deferred-expression/pattern scanners apply this
-/// limit so adversarial nesting produces a diagnostic instead of exhausting the
-/// stack. `E0106` reports the limit during AST parsing; deferred scans simply
-/// stop at the limit and let later parsing report any leftover tokens.
+/// Maximum nesting depth for recursive type syntax.
 const MAX_TYPE_DEPTH: u32 = 64;
+
+/// Maximum nesting depth for recursive expressions.
+const MAX_EXPRESSION_DEPTH: u32 = 64;
+
+/// Maximum nesting depth for recursive patterns.
+const MAX_PATTERN_DEPTH: u32 = 64;
 
 /// Maximum nesting depth for block-bearing statements.
 ///
@@ -86,12 +89,47 @@ fn parse_lexed(source: &str, file: FileId, lexed: LexOutput) -> ParseOutput {
 /// Context flags threaded through type parsing.
 #[derive(Copy, Clone, Debug, Default)]
 struct TypeContext {
-    /// Stop a deferred array-length expression at `or` (the success type of
+    /// Stop an array-length expression at `or` (the success type of
     /// `result of T or E` ends at the result's separator).
     stop_array_length_at_or: bool,
 }
 
-/// Context flags for deferred expression token capture.
+/// Context flags for expression parsing.
+///
+/// The stop flags resolve the grammar's whitespace-insensitive ambiguities
+/// between an array-length expression and its surrounding type:
+/// `result of array of byte with N or E` stops the length at `or`, and a
+/// parameter type `array of T with e and p as U` stops the length at `and`
+/// when the tokens after it start another parameter. Nested delimited
+/// subexpressions reset the context.
+#[derive(Copy, Clone, Debug, Default)]
+struct ExprContext {
+    /// Whether this expression is an `array ... with` length at this level.
+    array_length: bool,
+    /// Stop at `or` (only meaningful when `array_length` is set).
+    stop_at_or: bool,
+}
+
+impl ExprContext {
+    fn array_length(stop_at_or: bool) -> Self {
+        Self {
+            array_length: true,
+            stop_at_or,
+        }
+    }
+
+    fn nested(self) -> Self {
+        Self::default()
+    }
+
+    fn type_context(self) -> TypeContext {
+        TypeContext {
+            stop_array_length_at_or: self.array_length && self.stop_at_or,
+        }
+    }
+}
+
+/// Context flags for the recovery token scanner.
 #[derive(Copy, Clone, Debug, Default)]
 struct ExprStops {
     /// Stop at the start of the next top-level declaration (constant values).
@@ -111,22 +149,54 @@ impl ExprStops {
         }
     }
 
-    fn constant_initializer() -> Self {
-        Self {
-            stop_at_declaration: true,
-            array_length: false,
-            stop_array_length_at_or: false,
-        }
-    }
-
-    fn statement_expression() -> Self {
-        Self {
-            stop_at_declaration: true,
-            array_length: false,
-            stop_array_length_at_or: false,
+    fn from_context(context: ExprContext) -> Self {
+        if context.array_length {
+            Self::array_length(context.stop_at_or)
+        } else {
+            Self {
+                stop_at_declaration: true,
+                array_length: false,
+                stop_array_length_at_or: false,
+            }
         }
     }
 }
+
+/// Internal marker returned when expression nesting exceeds the depth limit.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct ExpressionTooDeep;
+
+/// Internal marker returned when pattern nesting exceeds the depth limit.
+/// `open_groups` is the number of constructor parentheses already consumed
+/// when the limit was reached, used by iterative over-deep recovery.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct PatternTooDeep {
+    open_groups: u32,
+}
+
+/// Precedence-climbing binary/comparison operator classification.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum InfixToken {
+    Or,
+    And,
+    Comparison,
+    BitwiseOr,
+    BitwiseExclusiveOr,
+    BitwiseAnd,
+    ShiftLeft,
+    ShiftRight,
+    ShiftMalformed,
+    Joined,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Modulo,
+}
+
+/// Precedence of prefix `not`, which binds looser than comparison but tighter
+/// than `and`/`or`.
+const NOT_PRECEDENCE: u8 = 3;
 
 fn is_top_level_starter(kind: &TokenKind) -> bool {
     matches!(
@@ -145,7 +215,7 @@ fn is_top_level_starter(kind: &TokenKind) -> bool {
 
 /// Returns whether `kind` can begin an expression. Statements use this to
 /// decide whether `give back` has a value and to recognise expression
-/// statements without parsing the expression during milestone 2.3.
+/// statements before invoking the expression parser.
 fn starts_expression(kind: &TokenKind) -> bool {
     match kind {
         TokenKind::Identifier
@@ -178,21 +248,20 @@ fn starts_expression(kind: &TokenKind) -> bool {
     }
 }
 
-/// A delimiter group tracked while scanning a deferred expression.
+/// A delimiter group tracked while scanning an expression for recovery.
 #[derive(Copy, Clone, Debug)]
 struct Group {
     close: Punctuation,
     can_close: bool,
 }
 
-/// Lightweight token scanner used for deferred expression regions, matching
-/// block ends and skipping types in closure headers. It never emits diagnostics
-/// and never constructs AST nodes.
+/// Lightweight token scanner used to skip over-deep expressions during
+/// recovery, match block ends and skip types in closure headers. It never
+/// emits diagnostics and never constructs AST nodes.
 struct TokenScanner<'a> {
     tokens: &'a [Token],
     pos: usize,
     type_depth: u32,
-    pattern_depth: u32,
 }
 
 impl<'a> TokenScanner<'a> {
@@ -201,7 +270,6 @@ impl<'a> TokenScanner<'a> {
             tokens,
             pos: pos.min(tokens.len().saturating_sub(1)),
             type_depth: 0,
-            pattern_depth: 0,
         }
     }
 
@@ -451,88 +519,6 @@ impl<'a> TokenScanner<'a> {
         }
 
         self.pos > start
-    }
-
-    /// Scans one pattern without building an AST. Returns whether any token was
-    /// consumed. Scans deeper than [`MAX_TYPE_DEPTH`] stop without consuming.
-    fn skip_pattern(&mut self) -> bool {
-        if self.pattern_depth >= MAX_TYPE_DEPTH {
-            return false;
-        }
-        let start = self.pos;
-        self.pattern_depth += 1;
-        self.skip_pattern_inner();
-        self.pattern_depth -= 1;
-        self.pos > start
-    }
-
-    fn skip_pattern_inner(&mut self) {
-        if let Some(keyword) = self.keyword() {
-            match keyword {
-                Keyword::Box | Keyword::Some | Keyword::Success | Keyword::Failure => {
-                    self.advance();
-                    if self.eat_punct(Punctuation::OpenParen) {
-                        self.skip_pattern_list();
-                        let _ = self.eat_punct(Punctuation::CloseParen);
-                    }
-                    return;
-                }
-                Keyword::None | Keyword::True | Keyword::False => {
-                    self.advance();
-                    return;
-                }
-                Keyword::Minus => {
-                    self.advance();
-                    if matches!(
-                        self.kind(),
-                        TokenKind::IntegerLiteral(_) | TokenKind::DecimalLiteral(_)
-                    ) {
-                        self.advance();
-                    }
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        if matches!(
-            self.kind(),
-            TokenKind::IntegerLiteral(_)
-                | TokenKind::DecimalLiteral(_)
-                | TokenKind::TextLiteral(_)
-        ) {
-            self.advance();
-            return;
-        }
-
-        if self.is_identifier() {
-            self.advance();
-            while self.eat_punct(Punctuation::Dot) {
-                if self.is_identifier() {
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            if self.eat_punct(Punctuation::OpenParen) {
-                self.skip_pattern_list();
-                let _ = self.eat_punct(Punctuation::CloseParen);
-            }
-        }
-    }
-
-    fn skip_pattern_list(&mut self) {
-        if self.at_punct(Punctuation::CloseParen) || self.at_eof() {
-            return;
-        }
-        let _ = self.skip_pattern();
-        while self.eat_punct(Punctuation::Comma) {
-            let before = self.pos;
-            let _ = self.skip_pattern();
-            if self.pos == before {
-                break;
-            }
-        }
     }
 
     fn at_expression_stop(&self, stops: ExprStops) -> bool {
@@ -872,7 +858,11 @@ struct BlockScan {
 /// block's `end` is missing). The matching `end` token itself is not consumed.
 fn scan_block_contents(tokens: &[Token], start: usize) -> BlockScan {
     let mut scanner = TokenScanner::new(tokens, start);
-    let mut depth: u32 = 0;
+    // `true` marks a `when` construct, `false` marks any other construct that
+    // owns an `end`. The stack distinguishes `otherwise when` (an else-if
+    // clause of the same `when`) from a nested `when` at the start of an
+    // `inspect`, `attempt` or other construct's `otherwise` block.
+    let mut constructs: Vec<bool> = Vec::new();
     loop {
         let kind = scanner.kind();
         if matches!(kind, TokenKind::Eof) {
@@ -888,13 +878,13 @@ fn scan_block_contents(tokens: &[Token], start: usize) -> BlockScan {
             };
         }
         if matches!(kind, TokenKind::Keyword(Keyword::End)) {
-            if depth == 0 {
+            if constructs.is_empty() {
                 return BlockScan {
                     stop_pos: scanner.pos,
                     end_pos: Some(scanner.pos),
                 };
             }
-            depth -= 1;
+            constructs.pop();
             scanner.advance();
             continue;
         }
@@ -906,16 +896,18 @@ fn scan_block_contents(tokens: &[Token], start: usize) -> BlockScan {
                             tokens[scanner.pos - 1].kind,
                             TokenKind::Keyword(Keyword::Otherwise)
                         );
-                    if !after_otherwise {
-                        depth += 1;
+                    if !(after_otherwise && constructs.last() == Some(&true)) {
+                        constructs.push(true);
                     }
                 }
                 Keyword::Repeat
                 | Keyword::Inspect
                 | Keyword::Attempt
                 | Keyword::Within
-                | Keyword::Unsafe => depth += 1,
-                Keyword::Taking if closure_is_block_body(tokens, scanner.pos) => depth += 1,
+                | Keyword::Unsafe => constructs.push(false),
+                Keyword::Taking if closure_is_block_body(tokens, scanner.pos) => {
+                    constructs.push(false);
+                }
                 _ => {}
             }
         }
@@ -961,6 +953,8 @@ struct Parser<'a> {
     next_doc: usize,
     next_id: u32,
     type_depth: u32,
+    expression_depth: u32,
+    pattern_depth: u32,
     statement_depth: u32,
 }
 
@@ -976,6 +970,8 @@ impl<'a> Parser<'a> {
             next_doc: 0,
             next_id: 0,
             type_depth: 0,
+            expression_depth: 0,
+            pattern_depth: 0,
             statement_depth: 0,
         }
     }
@@ -1092,6 +1088,25 @@ impl<'a> Parser<'a> {
 
     fn at_top_level_starter(&self) -> bool {
         is_top_level_starter(self.kind())
+    }
+
+    fn peek_punct(&self, offset: usize) -> Option<Punctuation> {
+        let index = self
+            .pos
+            .saturating_add(offset)
+            .min(self.tokens.len().saturating_sub(1));
+        match self.tokens[index].kind {
+            TokenKind::Punctuation(punctuation) => Some(punctuation),
+            _ => None,
+        }
+    }
+
+    fn peek_is_identifier(&self, offset: usize) -> bool {
+        let index = self
+            .pos
+            .saturating_add(offset)
+            .min(self.tokens.len().saturating_sub(1));
+        matches!(self.tokens[index].kind, TokenKind::Identifier)
     }
 
     fn advance(&mut self) -> Token {
@@ -1791,7 +1806,7 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect_punct(Punctuation::Equals)?;
-        let value = self.parse_deferred_expression(ExprStops::constant_initializer());
+        let value = self.parse_expression(ExprContext::default());
         Some(DeclarationKind::Constant(ConstantDeclaration {
             name,
             ty,
@@ -2068,12 +2083,12 @@ impl<'a> Parser<'a> {
                     self.expect_keyword(Keyword::Of)?;
                     let element = self.parse_type(context)?;
                     self.expect_keyword(Keyword::With)?;
-                    let length = self.parse_deferred_expression(ExprStops::array_length(
+                    let length = self.parse_expression(ExprContext::array_length(
                         context.stop_array_length_at_or,
                     ));
                     TypeKind::Array {
                         element: Box::new(element),
-                        length,
+                        length: Box::new(length),
                     }
                 }
                 Keyword::Function => {
@@ -2140,71 +2155,1185 @@ impl<'a> Parser<'a> {
         Some(Type { id, span, kind })
     }
 
-    fn parse_deferred_expression(&mut self, stops: ExprStops) -> DeferredExpression {
-        let id = self.node_id();
-        let start_span = self.current().span;
-        let (consumed, end_pos) = {
-            let mut scanner = TokenScanner::new(&self.tokens, self.pos);
-            let consumed = scanner.skip_expression(stops);
-            (consumed, scanner.pos)
-        };
-        if consumed {
-            let end_span = self.tokens[end_pos - 1].span;
-            let span = start_span.join(end_span).unwrap_or(start_span);
-            self.pos = end_pos;
-            return DeferredExpression { id, span };
+    fn parse_expression(&mut self, context: ExprContext) -> Expression {
+        let saved_depth = self.expression_depth;
+        self.expression_depth = 0;
+        let result = self.parse_expression_checked(context);
+        self.expression_depth = saved_depth;
+        match result {
+            Ok(expression) => expression,
+            Err(ExpressionTooDeep) => {
+                let span = self.current().span;
+                self.report_expression_too_deep(span);
+                let stops = ExprStops::from_context(context);
+                let (consumed, end_pos) = {
+                    let mut scanner = TokenScanner::new(&self.tokens, self.pos);
+                    let consumed = scanner.skip_expression(stops);
+                    (consumed, scanner.pos)
+                };
+                if consumed {
+                    self.pos = end_pos;
+                }
+                let end = if consumed {
+                    self.tokens[end_pos - 1].span.end()
+                } else {
+                    span.start()
+                };
+                self.missing_expression(Span::new(self.file, span.start(), end.max(span.start())))
+            }
         }
+    }
+
+    fn missing_expression(&mut self, span: Span) -> Expression {
+        let id = self.node_id();
+        Expression {
+            id,
+            span,
+            kind: ExpressionKind::Missing,
+        }
+    }
+
+    fn report_expression_too_deep(&mut self, span: Span) {
         let found = self.describe_current();
         self.emit(
-            codes::EXPECTED_EXPRESSION,
-            format!("expected an expression, found {found}"),
-            start_span,
-            "expected an expression",
+            codes::NESTING_TOO_DEEP,
+            format!(
+                "expression nesting exceeds the maximum depth of {MAX_EXPRESSION_DEPTH}, found {found}"
+            ),
+            span,
+            "expression is nested too deeply",
         );
-        DeferredExpression {
-            id,
-            span: Span::empty(self.file, start_span.start()),
+    }
+
+    fn enter_expression_depth(&mut self) -> Result<(), ExpressionTooDeep> {
+        if self.expression_depth >= MAX_EXPRESSION_DEPTH {
+            Err(ExpressionTooDeep)
+        } else {
+            self.expression_depth += 1;
+            Ok(())
         }
     }
 
-    fn parse_deferred_pattern(&mut self) -> DeferredPattern {
-        let id = self.node_id();
-        let start_span = self.current().span;
-        let (consumed, end_pos) = {
-            let mut scanner = TokenScanner::new(&self.tokens, self.pos);
-            let consumed = scanner.skip_pattern();
-            (consumed, scanner.pos)
-        };
-        if consumed {
-            let end_span = self.tokens[end_pos - 1].span;
-            let span = start_span.join(end_span).unwrap_or(start_span);
-            self.pos = end_pos;
-            return DeferredPattern { id, span };
+    fn parse_expression_checked(
+        &mut self,
+        context: ExprContext,
+    ) -> Result<Expression, ExpressionTooDeep> {
+        self.enter_expression_depth()?;
+        let result = self.parse_binary_expression(0, context);
+        self.expression_depth -= 1;
+        result
+    }
+
+    /// Skips from the current token through the closer matching an already
+    /// consumed opener, returning the end offset of the skipped token (or the
+    /// previous token's end when nothing was skipped). Stops before block
+    /// terminators at the top level so recovery never escapes the statement.
+    fn skip_to_matching_closer(&mut self, close: Punctuation) -> u32 {
+        let mut stack: Vec<Punctuation> = Vec::new();
+        loop {
+            if self.at_eof() || self.at_top_level_starter() {
+                break;
+            }
+            if stack.is_empty()
+                && matches!(
+                    self.keyword(),
+                    Some(Keyword::End | Keyword::Otherwise | Keyword::Case)
+                )
+            {
+                break;
+            }
+            match self.kind().clone() {
+                TokenKind::Punctuation(Punctuation::OpenParen) => {
+                    stack.push(Punctuation::CloseParen);
+                    self.advance();
+                }
+                TokenKind::Punctuation(Punctuation::OpenBracket) => {
+                    stack.push(Punctuation::CloseBracket);
+                    self.advance();
+                }
+                TokenKind::Punctuation(
+                    punctuation @ (Punctuation::CloseParen | Punctuation::CloseBracket),
+                ) => {
+                    if stack.last() == Some(&punctuation) {
+                        stack.pop();
+                        self.advance();
+                    } else if stack.is_empty() {
+                        if punctuation == close {
+                            self.advance();
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                _ => {
+                    self.advance();
+                }
+            }
         }
+        self.prev_end()
+    }
+
+    fn recover_overdeep_to_closer(&mut self, close: Punctuation) -> u32 {
+        let span = self.current().span;
+        self.report_expression_too_deep(span);
+        self.skip_to_matching_closer(close)
+    }
+
+    fn parse_binary_expression(
+        &mut self,
+        min_precedence: u8,
+        context: ExprContext,
+    ) -> Result<Expression, ExpressionTooDeep> {
+        let mut precedence_cap = None;
+        let mut expression = if min_precedence <= NOT_PRECEDENCE && self.at_keyword(Keyword::Not) {
+            self.enter_expression_depth()?;
+            let id = self.node_id();
+            let start = self.current().span.start();
+            self.advance();
+            let operand = self.parse_binary_expression(NOT_PRECEDENCE, context);
+            self.expression_depth -= 1;
+            let operand = operand?;
+            let span = Span::new(self.file, start, operand.span.end().max(start));
+            precedence_cap = Some(NOT_PRECEDENCE - 1);
+            Expression {
+                id,
+                span,
+                kind: ExpressionKind::Unary {
+                    operator: UnaryOperator::Not,
+                    operand: Box::new(operand),
+                },
+            }
+        } else {
+            self.parse_unary_expression(context)?
+        };
+        let mut seen_comparison = false;
+        loop {
+            if context.array_length && context.stop_at_or && self.at_keyword(Keyword::Or) {
+                break;
+            }
+            let Some((precedence, infix)) = self.peek_infix_operator(context) else {
+                break;
+            };
+            if precedence < min_precedence {
+                break;
+            }
+            if precedence_cap.is_some_and(|cap| precedence > cap) {
+                break;
+            }
+            if infix == InfixToken::Comparison && seen_comparison {
+                break;
+            }
+            let id = self.node_id();
+            let operator = self.consume_infix_operator(infix);
+            if infix == InfixToken::Comparison {
+                seen_comparison = true;
+            }
+            let right = self.parse_binary_expression(precedence + 1, context)?;
+            let span = Span::new(
+                self.file,
+                expression.span.start(),
+                right.span.end().max(expression.span.start()),
+            );
+            expression = Expression {
+                id,
+                span,
+                kind: ExpressionKind::Binary {
+                    operator,
+                    left: Box::new(expression),
+                    right: Box::new(right),
+                },
+            };
+            precedence_cap = Some(precedence_cap.map_or(precedence, |cap: u8| cap.min(precedence)));
+        }
+        Ok(expression)
+    }
+
+    fn peek_infix_operator(&self, context: ExprContext) -> Option<(u8, InfixToken)> {
+        let keyword = self.keyword()?;
+        Some(match keyword {
+            Keyword::Or => (1, InfixToken::Or),
+            Keyword::And => {
+                if context.array_length && self.and_starts_parameter_ahead() {
+                    return None;
+                }
+                (2, InfixToken::And)
+            }
+            Keyword::Is => (4, InfixToken::Comparison),
+            Keyword::Bitwise => match self.peek_keyword(1) {
+                Some(Keyword::Exclusive) => (6, InfixToken::BitwiseExclusiveOr),
+                Some(Keyword::And) => (7, InfixToken::BitwiseAnd),
+                _ => (5, InfixToken::BitwiseOr),
+            },
+            Keyword::Shifted => match self.peek_keyword(1) {
+                Some(Keyword::Left) => (8, InfixToken::ShiftLeft),
+                Some(Keyword::Right) => (8, InfixToken::ShiftRight),
+                _ => (8, InfixToken::ShiftMalformed),
+            },
+            Keyword::Joined => (9, InfixToken::Joined),
+            Keyword::Plus => (10, InfixToken::Add),
+            Keyword::Minus => (10, InfixToken::Subtract),
+            Keyword::Multiplied => (11, InfixToken::Multiply),
+            Keyword::Divided => (11, InfixToken::Divide),
+            Keyword::Modulo => (11, InfixToken::Modulo),
+            _ => return None,
+        })
+    }
+
+    fn consume_infix_operator(&mut self, infix: InfixToken) -> BinaryOperator {
+        match infix {
+            InfixToken::Or => {
+                self.advance();
+                BinaryOperator::Or
+            }
+            InfixToken::And => {
+                self.advance();
+                BinaryOperator::And
+            }
+            InfixToken::Comparison => self.parse_comparison_operator(),
+            InfixToken::BitwiseOr => {
+                self.advance();
+                let _ = self.expect_keyword(Keyword::Or);
+                BinaryOperator::BitwiseOr
+            }
+            InfixToken::BitwiseExclusiveOr => {
+                self.advance();
+                self.advance();
+                let _ = self.expect_keyword(Keyword::Or);
+                BinaryOperator::BitwiseExclusiveOr
+            }
+            InfixToken::BitwiseAnd => {
+                self.advance();
+                self.advance();
+                BinaryOperator::BitwiseAnd
+            }
+            InfixToken::ShiftLeft => {
+                self.advance();
+                self.advance();
+                let _ = self.expect_keyword(Keyword::By);
+                BinaryOperator::ShiftLeft
+            }
+            InfixToken::ShiftRight => {
+                self.advance();
+                self.advance();
+                let _ = self.expect_keyword(Keyword::By);
+                BinaryOperator::ShiftRight
+            }
+            InfixToken::ShiftMalformed => {
+                self.advance();
+                let span = self.current().span;
+                let found = self.describe_current();
+                self.emit(
+                    codes::EXPECTED_TOKEN,
+                    format!("expected `left` or `right`, found {found}"),
+                    span,
+                    "expected `left` or `right`",
+                );
+                BinaryOperator::ShiftLeft
+            }
+            InfixToken::Joined => {
+                self.advance();
+                let _ = self.expect_keyword(Keyword::With);
+                BinaryOperator::JoinedWith
+            }
+            InfixToken::Add => {
+                self.advance();
+                BinaryOperator::Add
+            }
+            InfixToken::Subtract => {
+                self.advance();
+                BinaryOperator::Subtract
+            }
+            InfixToken::Multiply => {
+                self.advance();
+                let _ = self.expect_keyword(Keyword::By);
+                BinaryOperator::Multiply
+            }
+            InfixToken::Divide => {
+                self.advance();
+                let _ = self.expect_keyword(Keyword::By);
+                BinaryOperator::Divide
+            }
+            InfixToken::Modulo => {
+                self.advance();
+                BinaryOperator::Modulo
+            }
+        }
+    }
+
+    fn and_starts_parameter_ahead(&self) -> bool {
+        let value_parameter =
+            self.peek_is_identifier(1) && self.peek_keyword(2) == Some(Keyword::As);
+        let receiver = matches!(
+            self.peek_keyword(1),
+            Some(Keyword::Changing | Keyword::Owning)
+        ) && self.peek_keyword(2) == Some(Keyword::This);
+        value_parameter || receiver
+    }
+
+    /// Consumes a comparison phrase after checking for `is`. Always returns a
+    /// fallback operator after reporting a malformed phrase so the right
+    /// operand can still be parsed and recovery stays local.
+    fn parse_comparison_operator(&mut self) -> BinaryOperator {
+        let _ = self.eat_keyword(Keyword::Is);
+        if self.eat_keyword(Keyword::Equal).is_some() {
+            let _ = self.expect_keyword(Keyword::To);
+            return BinaryOperator::Equal;
+        }
+        if self.eat_keyword(Keyword::Not).is_some() {
+            let _ = self.expect_keyword(Keyword::Equal);
+            let _ = self.expect_keyword(Keyword::To);
+            return BinaryOperator::NotEqual;
+        }
+        if self.eat_keyword(Keyword::Less).is_some() {
+            let _ = self.expect_keyword(Keyword::Than);
+            return BinaryOperator::LessThan;
+        }
+        if self.eat_keyword(Keyword::Greater).is_some() {
+            let _ = self.expect_keyword(Keyword::Than);
+            return BinaryOperator::GreaterThan;
+        }
+        if self.eat_keyword(Keyword::At).is_some() {
+            if self.eat_keyword(Keyword::Most).is_some() {
+                return BinaryOperator::AtMost;
+            }
+            if self.eat_keyword(Keyword::Least).is_some() {
+                return BinaryOperator::AtLeast;
+            }
+            let span = self.current().span;
+            let found = self.describe_current();
+            self.emit(
+                codes::EXPECTED_TOKEN,
+                format!("expected `most` or `least`, found {found}"),
+                span,
+                "expected `most` or `least`",
+            );
+            return BinaryOperator::AtMost;
+        }
+        let span = self.current().span;
         let found = self.describe_current();
         self.emit(
-            codes::EXPECTED_PATTERN,
-            format!("expected a pattern, found {found}"),
-            start_span,
-            "expected a pattern",
+            codes::EXPECTED_TOKEN,
+            format!("expected `equal`, `not`, `less`, `greater` or `at` after `is`, found {found}"),
+            span,
+            "expected a comparison operator",
         );
-        DeferredPattern {
-            id,
-            span: Span::empty(self.file, start_span.start()),
+        BinaryOperator::Equal
+    }
+
+    fn parse_unary_expression(
+        &mut self,
+        context: ExprContext,
+    ) -> Result<Expression, ExpressionTooDeep> {
+        if self.at_keyword(Keyword::Minus) {
+            self.enter_expression_depth()?;
+            let id = self.node_id();
+            let start = self.current().span.start();
+            self.advance();
+            let operand = self.parse_unary_expression(context);
+            self.expression_depth -= 1;
+            let operand = operand?;
+            let span = Span::new(self.file, start, operand.span.end().max(start));
+            return Ok(Expression {
+                id,
+                span,
+                kind: ExpressionKind::Unary {
+                    operator: UnaryOperator::Negate,
+                    operand: Box::new(operand),
+                },
+            });
+        }
+        if self.at_keyword(Keyword::Bitwise) {
+            self.enter_expression_depth()?;
+            let id = self.node_id();
+            let start = self.current().span.start();
+            self.advance();
+            let _ = self.expect_keyword(Keyword::Not);
+            let operand = self.parse_unary_expression(context);
+            self.expression_depth -= 1;
+            let operand = operand?;
+            let span = Span::new(self.file, start, operand.span.end().max(start));
+            return Ok(Expression {
+                id,
+                span,
+                kind: ExpressionKind::Unary {
+                    operator: UnaryOperator::BitwiseNot,
+                    operand: Box::new(operand),
+                },
+            });
+        }
+        if self.at_keyword(Keyword::Convert) {
+            self.enter_expression_depth()?;
+            let id = self.node_id();
+            let start = self.current().span.start();
+            self.advance();
+            let value = self.parse_unary_expression(context);
+            self.expression_depth -= 1;
+            let value = value?;
+            if self.eat_keyword(Keyword::To).is_none() {
+                let span = self.current().span;
+                let found = self.describe_current();
+                self.emit(
+                    codes::EXPECTED_TOKEN,
+                    format!("expected `to`, found {found}"),
+                    span,
+                    "expected `to`",
+                );
+                return Ok(self.missing_expression(self.span_from(start)));
+            }
+            let Some(ty) = self.parse_type(context.type_context()) else {
+                return Ok(self.missing_expression(self.span_from(start)));
+            };
+            let span = self.span_from(start);
+            return Ok(Expression {
+                id,
+                span,
+                kind: ExpressionKind::Convert {
+                    value: Box::new(value),
+                    ty,
+                },
+            });
+        }
+        self.parse_postfix_expression(context)
+    }
+
+    fn parse_postfix_expression(
+        &mut self,
+        context: ExprContext,
+    ) -> Result<Expression, ExpressionTooDeep> {
+        let mut expression = self.parse_primary_expression(context)?;
+        loop {
+            if self.at_punct(Punctuation::OpenParen) {
+                let id = self.node_id();
+                let start = expression.span.start();
+                self.advance();
+                let mut arguments = Vec::new();
+                let mut failed = false;
+                if !self.at_punct(Punctuation::CloseParen) {
+                    loop {
+                        match self.parse_argument(context.nested()) {
+                            Ok(argument) => arguments.push(argument),
+                            Err(ExpressionTooDeep) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if self.eat_punct(Punctuation::Comma).is_none() {
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    let _ = self.recover_overdeep_to_closer(Punctuation::CloseParen);
+                    let span = Span::new(self.file, start, self.prev_end().max(start));
+                    expression = Expression {
+                        id,
+                        span,
+                        kind: ExpressionKind::Missing,
+                    };
+                } else {
+                    let _ = self.expect_punct(Punctuation::CloseParen);
+                    let span = Span::new(self.file, start, self.prev_end().max(start));
+                    expression = Expression {
+                        id,
+                        span,
+                        kind: ExpressionKind::Call {
+                            callee: Box::new(expression),
+                            arguments,
+                        },
+                    };
+                }
+            } else if self.at_punct(Punctuation::Dot) {
+                let id = self.node_id();
+                let start = expression.span.start();
+                self.advance();
+                match self.expect_identifier() {
+                    Some(field) => {
+                        let span = Span::new(self.file, start, self.prev_end().max(start));
+                        expression = Expression {
+                            id,
+                            span,
+                            kind: ExpressionKind::Field {
+                                receiver: Box::new(expression),
+                                field,
+                            },
+                        };
+                    }
+                    None => {
+                        let span = Span::new(self.file, start, self.prev_end().max(start));
+                        expression = Expression {
+                            id,
+                            span,
+                            kind: ExpressionKind::Missing,
+                        };
+                        break;
+                    }
+                }
+            } else if self.at_punct(Punctuation::OpenBracket) {
+                let id = self.node_id();
+                let start = expression.span.start();
+                self.advance();
+                match self.parse_expression_checked(context.nested()) {
+                    Ok(index) => {
+                        let _ = self.expect_punct(Punctuation::CloseBracket);
+                        let span = Span::new(self.file, start, self.prev_end().max(start));
+                        expression = Expression {
+                            id,
+                            span,
+                            kind: ExpressionKind::Index {
+                                receiver: Box::new(expression),
+                                index: Box::new(index),
+                            },
+                        };
+                    }
+                    Err(ExpressionTooDeep) => {
+                        let _ = self.recover_overdeep_to_closer(Punctuation::CloseBracket);
+                        let span = Span::new(self.file, start, self.prev_end().max(start));
+                        expression = Expression {
+                            id,
+                            span,
+                            kind: ExpressionKind::Missing,
+                        };
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(expression)
+    }
+
+    fn parse_argument(&mut self, context: ExprContext) -> Result<Argument, ExpressionTooDeep> {
+        let id = self.node_id();
+        let start = self.current().span.start();
+        if self.is_identifier() && self.peek_punct(1) == Some(Punctuation::Equals) {
+            let name = self.expect_identifier().expect("checked identifier");
+            let _ = self.eat_punct(Punctuation::Equals);
+            let value = self.parse_expression_checked(context)?;
+            let span = Span::new(self.file, start, self.prev_end().max(start));
+            Ok(Argument {
+                id,
+                span,
+                name: Some(name),
+                value,
+            })
+        } else {
+            let value = self.parse_expression_checked(context)?;
+            let span = Span::new(self.file, start, value.span.end().max(start));
+            Ok(Argument {
+                id,
+                span,
+                name: None,
+                value,
+            })
         }
     }
 
-    fn parse_statement_expression(&mut self) -> DeferredExpression {
-        self.parse_deferred_expression(ExprStops::statement_expression())
+    fn parse_primary_expression(
+        &mut self,
+        context: ExprContext,
+    ) -> Result<Expression, ExpressionTooDeep> {
+        let id = self.node_id();
+        let start_span = self.current().span;
+        let start = start_span.start();
+        let kind = match self.kind().clone() {
+            TokenKind::IntegerLiteral(value) => {
+                self.advance();
+                ExpressionKind::Literal(Literal::Integer(value))
+            }
+            TokenKind::DecimalLiteral(value) => {
+                self.advance();
+                ExpressionKind::Literal(Literal::Decimal(DecimalValue::from_f64(value)))
+            }
+            TokenKind::TextLiteral(value) => {
+                self.advance();
+                ExpressionKind::Literal(Literal::Text(value))
+            }
+            TokenKind::Identifier => {
+                let name = self.expect_identifier().expect("identifier");
+                ExpressionKind::Identifier(name)
+            }
+            TokenKind::Keyword(Keyword::True) => {
+                self.advance();
+                ExpressionKind::Literal(Literal::Truth(true))
+            }
+            TokenKind::Keyword(Keyword::False) => {
+                self.advance();
+                ExpressionKind::Literal(Literal::Truth(false))
+            }
+            TokenKind::Keyword(Keyword::Nothing) => {
+                self.advance();
+                ExpressionKind::Literal(Literal::Nothing)
+            }
+            TokenKind::Keyword(Keyword::None) => {
+                self.advance();
+                ExpressionKind::Literal(Literal::None)
+            }
+            TokenKind::Keyword(Keyword::This) => {
+                self.advance();
+                ExpressionKind::This
+            }
+            TokenKind::Punctuation(Punctuation::OpenParen) => {
+                self.advance();
+                match self.parse_expression_checked(context.nested()) {
+                    Ok(inner) => {
+                        let _ = self.expect_punct(Punctuation::CloseParen);
+                        ExpressionKind::Parenthesized(Box::new(inner))
+                    }
+                    Err(ExpressionTooDeep) => {
+                        let _ = self.recover_overdeep_to_closer(Punctuation::CloseParen);
+                        ExpressionKind::Missing
+                    }
+                }
+            }
+            TokenKind::Punctuation(Punctuation::OpenBracket) => {
+                self.advance();
+                let mut entries = Vec::new();
+                let mut failed = false;
+                if !self.at_punct(Punctuation::CloseBracket) {
+                    loop {
+                        let entry_id = self.node_id();
+                        let entry_start = self.current().span.start();
+                        let element = match self.parse_expression_checked(context.nested()) {
+                            Ok(element) => element,
+                            Err(ExpressionTooDeep) => {
+                                failed = true;
+                                break;
+                            }
+                        };
+                        let value = if self.eat_punct(Punctuation::Colon).is_some() {
+                            match self.parse_expression_checked(context.nested()) {
+                                Ok(value) => Some(value),
+                                Err(ExpressionTooDeep) => {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let entry_span =
+                            Span::new(self.file, entry_start, self.prev_end().max(entry_start));
+                        entries.push(CollectionEntry {
+                            id: entry_id,
+                            span: entry_span,
+                            element,
+                            value,
+                        });
+                        if self.eat_punct(Punctuation::Comma).is_none() {
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    let _ = self.recover_overdeep_to_closer(Punctuation::CloseBracket);
+                    ExpressionKind::Missing
+                } else {
+                    let _ = self.expect_punct(Punctuation::CloseBracket);
+                    ExpressionKind::Collection(entries)
+                }
+            }
+            TokenKind::Keyword(
+                keyword @ (Keyword::Some
+                | Keyword::Success
+                | Keyword::Failure
+                | Keyword::Box
+                | Keyword::Unbox),
+            ) => {
+                self.advance();
+                if self.eat_punct(Punctuation::OpenParen).is_none() {
+                    let _ = self.expect_punct(Punctuation::OpenParen);
+                    return Ok(self.missing_expression(self.span_from(start)));
+                }
+                let inner = match self.parse_expression_checked(context.nested()) {
+                    Ok(inner) => inner,
+                    Err(ExpressionTooDeep) => {
+                        let _ = self.recover_overdeep_to_closer(Punctuation::CloseParen);
+                        return Ok(self.missing_expression(self.span_from(start)));
+                    }
+                };
+                let _ = self.expect_punct(Punctuation::CloseParen);
+                let inner = Box::new(inner);
+                match keyword {
+                    Keyword::Some => ExpressionKind::Some(inner),
+                    Keyword::Success => ExpressionKind::Success(inner),
+                    Keyword::Failure => ExpressionKind::Failure(inner),
+                    Keyword::Box => ExpressionKind::Boxed(inner),
+                    Keyword::Unbox => ExpressionKind::Unboxed(inner),
+                    _ => unreachable!("guarded keyword"),
+                }
+            }
+            TokenKind::Keyword(Keyword::Address) => {
+                self.advance();
+                if self.eat_keyword(Keyword::Of).is_none() {
+                    let span = self.current().span;
+                    let found = self.describe_current();
+                    self.emit(
+                        codes::EXPECTED_TOKEN,
+                        format!("expected `of`, found {found}"),
+                        span,
+                        "expected `of`",
+                    );
+                    return Ok(self.missing_expression(self.span_from(start)));
+                }
+                let place = self.parse_place();
+                ExpressionKind::AddressOf(place)
+            }
+            TokenKind::Keyword(Keyword::Load) => {
+                self.advance();
+                let value = self.parse_expression_checked(context.nested())?;
+                if self.eat_keyword(Keyword::As).is_none() {
+                    let span = self.current().span;
+                    let found = self.describe_current();
+                    self.emit(
+                        codes::EXPECTED_TOKEN,
+                        format!("expected `as`, found {found}"),
+                        span,
+                        "expected `as`",
+                    );
+                    return Ok(self.missing_expression(self.span_from(start)));
+                }
+                let Some(ty) = self.parse_type(context.type_context()) else {
+                    return Ok(self.missing_expression(self.span_from(start)));
+                };
+                ExpressionKind::Load {
+                    value: Box::new(value),
+                    ty,
+                }
+            }
+            TokenKind::Keyword(Keyword::Null) => {
+                self.advance();
+                if self.eat_keyword(Keyword::Pointer).is_none() {
+                    let span = self.current().span;
+                    let found = self.describe_current();
+                    self.emit(
+                        codes::EXPECTED_TOKEN,
+                        format!("expected `pointer`, found {found}"),
+                        span,
+                        "expected `pointer`",
+                    );
+                    return Ok(self.missing_expression(self.span_from(start)));
+                }
+                if self.eat_keyword(Keyword::To).is_none() {
+                    let span = self.current().span;
+                    let found = self.describe_current();
+                    self.emit(
+                        codes::EXPECTED_TOKEN,
+                        format!("expected `to`, found {found}"),
+                        span,
+                        "expected `to`",
+                    );
+                    return Ok(self.missing_expression(self.span_from(start)));
+                }
+                let Some(ty) = self.parse_type(context.type_context()) else {
+                    return Ok(self.missing_expression(self.span_from(start)));
+                };
+                ExpressionKind::NullPointer { ty }
+            }
+            TokenKind::Keyword(Keyword::Taking) => {
+                self.advance();
+                let mut parameters = Vec::new();
+                if self.is_identifier() {
+                    loop {
+                        let parameter_id = self.node_id();
+                        let parameter_start = self.current().span.start();
+                        let name = self.expect_identifier().expect("identifier");
+                        let ty = if self.eat_keyword(Keyword::As).is_some() {
+                            self.parse_type(TypeContext::default())
+                        } else {
+                            None
+                        };
+                        let parameter_span = Span::new(
+                            self.file,
+                            parameter_start,
+                            self.prev_end().max(parameter_start),
+                        );
+                        parameters.push(ClosureParameter {
+                            id: parameter_id,
+                            span: parameter_span,
+                            name,
+                            ty,
+                        });
+                        if self.eat_keyword(Keyword::And).is_none() {
+                            break;
+                        }
+                        if !self.is_identifier() {
+                            let _ = self.expect_identifier();
+                            break;
+                        }
+                    }
+                }
+                let body = if self.eat_keyword(Keyword::Giving).is_some() {
+                    let value = self.parse_expression_checked(context.nested())?;
+                    ClosureBody::Expression(Box::new(value))
+                } else {
+                    let mut block = self.parse_block_content();
+                    if let Some(end) = self.eat_keyword(Keyword::End) {
+                        block.end_span = Some(end);
+                        block.span = Span::new(self.file, block.span.start(), end.end());
+                    } else {
+                        self.missing_end(start_span);
+                    }
+                    ClosureBody::Block(block)
+                };
+                ExpressionKind::Closure(ClosureExpression { parameters, body })
+            }
+            _ => {
+                let span = self.current().span;
+                let found = self.describe_current();
+                self.emit(
+                    codes::EXPECTED_EXPRESSION,
+                    format!("expected an expression, found {found}"),
+                    span,
+                    "expected an expression",
+                );
+                return Ok(Expression {
+                    id,
+                    span: Span::empty(self.file, start),
+                    kind: ExpressionKind::Missing,
+                });
+            }
+        };
+        let span = self.span_from(start);
+        Ok(Expression { id, span, kind })
     }
 
-    fn empty_deferred_expression(&mut self) -> DeferredExpression {
+    fn parse_place(&mut self) -> Place {
         let id = self.node_id();
+        let start = self.current().span.start();
+        let mut place = if self.at_keyword(Keyword::This) {
+            self.advance();
+            Place {
+                id,
+                span: self.span_from(start),
+                kind: PlaceKind::This,
+            }
+        } else if self.is_identifier() {
+            let name = self.expect_identifier().expect("identifier");
+            Place {
+                id,
+                span: self.span_from(start),
+                kind: PlaceKind::Identifier(name),
+            }
+        } else {
+            let span = self.current().span;
+            let found = self.describe_current();
+            self.emit(
+                codes::EXPECTED_PLACE,
+                format!("expected a place expression, found {found}"),
+                span,
+                "expected a place expression",
+            );
+            return Place {
+                id,
+                span: Span::empty(self.file, start),
+                kind: PlaceKind::Missing,
+            };
+        };
+        loop {
+            if self.at_punct(Punctuation::Dot) {
+                let next_id = self.node_id();
+                self.advance();
+                match self.expect_identifier() {
+                    Some(field) => {
+                        let span = self.span_from(start);
+                        place = Place {
+                            id: next_id,
+                            span,
+                            kind: PlaceKind::Field {
+                                base: Box::new(place),
+                                field,
+                            },
+                        };
+                    }
+                    None => break,
+                }
+            } else if self.at_punct(Punctuation::OpenBracket) {
+                let next_id = self.node_id();
+                self.advance();
+                let index = match self.parse_expression_checked(ExprContext::default()) {
+                    Ok(index) => {
+                        let _ = self.expect_punct(Punctuation::CloseBracket);
+                        index
+                    }
+                    Err(ExpressionTooDeep) => {
+                        let error_span = self.current().span;
+                        self.report_expression_too_deep(error_span);
+                        let _ = self.skip_to_matching_closer(Punctuation::CloseBracket);
+                        self.missing_expression(Span::empty(self.file, error_span.start()))
+                    }
+                };
+                let span = self.span_from(start);
+                place = Place {
+                    id: next_id,
+                    span,
+                    kind: PlaceKind::Index {
+                        base: Box::new(place),
+                        index: Box::new(index),
+                    },
+                };
+            } else {
+                break;
+            }
+        }
+        place
+    }
+
+    fn parse_pattern(&mut self) -> Pattern {
+        let saved_depth = self.pattern_depth;
+        self.pattern_depth = 0;
+        let start_pos = self.pos;
+        let start_span = self.current().span;
+        let result = self.parse_pattern_checked();
+        self.pattern_depth = saved_depth;
+        match result {
+            Ok(pattern) => pattern,
+            Err(PatternTooDeep { open_groups }) => {
+                let limit_span = self.current().span;
+                let found = self.describe_current();
+                self.emit(
+                    codes::NESTING_TOO_DEEP,
+                    format!(
+                        "pattern nesting exceeds the maximum depth of {MAX_PATTERN_DEPTH}, found {found}"
+                    ),
+                    limit_span,
+                    "pattern is nested too deeply",
+                );
+                let advanced = self.skip_overdeep_pattern(self.pos, open_groups);
+                if advanced > self.pos {
+                    self.pos = advanced;
+                }
+                let end_span = if self.pos > start_pos {
+                    self.tokens[self.pos - 1].span
+                } else {
+                    start_span
+                };
+                let id = self.node_id();
+                let span = start_span.join(end_span).unwrap_or(start_span);
+                Pattern {
+                    id,
+                    span,
+                    kind: PatternKind::Missing,
+                }
+            }
+        }
+    }
+
+    fn parse_pattern_checked(&mut self) -> Result<Pattern, PatternTooDeep> {
+        if self.pattern_depth >= MAX_PATTERN_DEPTH {
+            return Err(PatternTooDeep {
+                open_groups: self.pattern_depth,
+            });
+        }
+        self.pattern_depth += 1;
+        let result = self.parse_pattern_inner();
+        self.pattern_depth -= 1;
+        result
+    }
+
+    fn parse_pattern_inner(&mut self) -> Result<Pattern, PatternTooDeep> {
+        let id = self.node_id();
+        let start = self.current().span.start();
+        let kind = match self.kind().clone() {
+            TokenKind::Keyword(
+                keyword @ (Keyword::Box | Keyword::Some | Keyword::Success | Keyword::Failure),
+            ) => {
+                self.advance();
+                if self.eat_punct(Punctuation::OpenParen).is_none() {
+                    let _ = self.expect_punct(Punctuation::OpenParen);
+                    return Ok(Pattern {
+                        id,
+                        span: self.span_from(start),
+                        kind: PatternKind::Missing,
+                    });
+                }
+                let inner = self.parse_pattern_checked()?;
+                let _ = self.expect_punct(Punctuation::CloseParen);
+                let inner = Box::new(inner);
+                match keyword {
+                    Keyword::Box => PatternKind::Box(inner),
+                    Keyword::Some => PatternKind::Some(inner),
+                    Keyword::Success => PatternKind::Success(inner),
+                    Keyword::Failure => PatternKind::Failure(inner),
+                    _ => unreachable!("guarded keyword"),
+                }
+            }
+            TokenKind::Keyword(Keyword::None) => {
+                self.advance();
+                PatternKind::None
+            }
+            TokenKind::Keyword(Keyword::True) => {
+                self.advance();
+                PatternKind::Literal(PatternLiteral::Truth(true))
+            }
+            TokenKind::Keyword(Keyword::False) => {
+                self.advance();
+                PatternKind::Literal(PatternLiteral::Truth(false))
+            }
+            TokenKind::Keyword(Keyword::Minus) => {
+                self.advance();
+                match self.kind().clone() {
+                    TokenKind::IntegerLiteral(value) => {
+                        self.advance();
+                        PatternKind::Literal(PatternLiteral::Integer {
+                            negative: true,
+                            value,
+                        })
+                    }
+                    TokenKind::DecimalLiteral(value) => {
+                        self.advance();
+                        PatternKind::Literal(PatternLiteral::Decimal {
+                            negative: true,
+                            value: DecimalValue::from_f64(value),
+                        })
+                    }
+                    _ => {
+                        let span = self.current().span;
+                        let found = self.describe_current();
+                        self.emit(
+                            codes::EXPECTED_PATTERN,
+                            format!(
+                                "expected an integer or decimal literal after `minus` in a pattern, found {found}"
+                            ),
+                            span,
+                            "expected a numeric literal",
+                        );
+                        PatternKind::Missing
+                    }
+                }
+            }
+            TokenKind::IntegerLiteral(value) => {
+                self.advance();
+                PatternKind::Literal(PatternLiteral::Integer {
+                    negative: false,
+                    value,
+                })
+            }
+            TokenKind::DecimalLiteral(value) => {
+                self.advance();
+                PatternKind::Literal(PatternLiteral::Decimal {
+                    negative: false,
+                    value: DecimalValue::from_f64(value),
+                })
+            }
+            TokenKind::TextLiteral(value) => {
+                self.advance();
+                PatternKind::Literal(PatternLiteral::Text(value))
+            }
+            TokenKind::Identifier => {
+                let name_id = self.node_id();
+                let name_start = self.current().span.start();
+                let first = self.expect_identifier().expect("identifier");
+                let mut segments = vec![first];
+                let mut dots = 0_u32;
+                while self.eat_punct(Punctuation::Dot).is_some() {
+                    dots += 1;
+                    if let Some(segment) = self.expect_identifier() {
+                        segments.push(segment);
+                    } else {
+                        break;
+                    }
+                }
+                if dots == 0 {
+                    let identifier = segments.remove(0);
+                    PatternKind::Identifier(identifier)
+                } else if segments.len() < 2 {
+                    PatternKind::Missing
+                } else {
+                    let name_span =
+                        Span::new(self.file, name_start, self.prev_end().max(name_start));
+                    let name = QualifiedName {
+                        id: name_id,
+                        span: name_span,
+                        segments,
+                    };
+                    let mut arguments = Vec::new();
+                    if self.eat_punct(Punctuation::OpenParen).is_some() {
+                        loop {
+                            let argument = self.parse_pattern_checked()?;
+                            arguments.push(argument);
+                            if self.eat_punct(Punctuation::Comma).is_none() {
+                                break;
+                            }
+                        }
+                        let _ = self.expect_punct(Punctuation::CloseParen);
+                    }
+                    PatternKind::Constructor { name, arguments }
+                }
+            }
+            _ => {
+                let span = self.current().span;
+                let found = self.describe_current();
+                self.emit(
+                    codes::EXPECTED_PATTERN,
+                    format!("expected a pattern, found {found}"),
+                    span,
+                    "expected a pattern",
+                );
+                return Ok(Pattern {
+                    id,
+                    span: Span::empty(self.file, start),
+                    kind: PatternKind::Missing,
+                });
+            }
+        };
+        let span = self.span_from(start);
+        Ok(Pattern { id, span, kind })
+    }
+
+    /// Consumes the rest of an over-deep pattern by tracking parenthesis
+    /// balance iteratively. Stops before block terminators and top-level
+    /// declaration starters so recovery never escapes the enclosing statement.
+    fn skip_overdeep_pattern(&self, start_pos: usize, mut pending_groups: u32) -> usize {
+        let mut pos = start_pos;
+        let mut nested: u32 = 0;
+        while let Some(token) = self.tokens.get(pos) {
+            match token.kind {
+                TokenKind::Eof => break,
+                TokenKind::Keyword(
+                    Keyword::End
+                    | Keyword::Otherwise
+                    | Keyword::Case
+                    | Keyword::Public
+                    | Keyword::Private
+                    | Keyword::Define
+                    | Keyword::Implement
+                    | Keyword::Constant
+                    | Keyword::Use
+                    | Keyword::External,
+                ) => break,
+                TokenKind::Punctuation(Punctuation::OpenParen) => {
+                    nested = nested.saturating_add(1);
+                    pos += 1;
+                }
+                TokenKind::Punctuation(Punctuation::CloseParen) => {
+                    if nested > 0 {
+                        nested -= 1;
+                        pos += 1;
+                    } else if pending_groups > 0 {
+                        pending_groups -= 1;
+                        pos += 1;
+                        if pending_groups == 0 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                _ => pos += 1,
+            }
+        }
+        pos
+    }
+
+    fn parse_statement_expression(&mut self) -> Expression {
+        self.parse_expression(ExprContext::default())
+    }
+
+    fn missing_empty_expression(&mut self) -> Expression {
         let offset = self.current().span.start();
-        DeferredExpression {
-            id,
-            span: Span::empty(self.file, offset),
-        }
+        self.missing_expression(Span::empty(self.file, offset))
     }
 
     fn at_block_terminator(&self) -> bool {
@@ -2241,7 +3370,7 @@ impl<'a> Parser<'a> {
     }
 
     fn recover_statement(&mut self) {
-        if self.at_block_terminator() {
+        if self.at_block_terminator() || self.starts_statement() {
             return;
         }
         self.advance();
@@ -2326,17 +3455,13 @@ impl<'a> Parser<'a> {
         let id = self.node_id();
         let start = self.current().span.start();
         let kind = match keyword {
-            Some(Keyword::Remember) => {
-                StatementKind::Remember(self.parse_remember_statement()?)
-            }
+            Some(Keyword::Remember) => StatementKind::Remember(self.parse_remember_statement()?),
             Some(Keyword::Set) => StatementKind::Set(self.parse_set_statement()),
             Some(Keyword::Show) => {
                 self.advance();
                 StatementKind::Show(self.parse_statement_expression())
             }
-            Some(Keyword::Give) => {
-                StatementKind::GiveBack(self.parse_give_back_statement())
-            }
+            Some(Keyword::Give) => StatementKind::GiveBack(self.parse_give_back_statement()),
             Some(Keyword::When) => {
                 self.statement_depth += 1;
                 let statement = self.parse_when_statement();
@@ -2418,13 +3543,13 @@ impl<'a> Parser<'a> {
 
     fn parse_set_statement(&mut self) -> SetStatement {
         self.expect_keyword(Keyword::Set);
-        let target = self.parse_statement_expression();
+        let target = self.parse_place();
         self.expect_keyword(Keyword::To);
         let value = self.parse_statement_expression();
         SetStatement { target, value }
     }
 
-    fn parse_give_back_statement(&mut self) -> Option<DeferredExpression> {
+    fn parse_give_back_statement(&mut self) -> Option<Expression> {
         self.expect_keyword(Keyword::Give);
         self.expect_keyword(Keyword::Back);
         if starts_expression(self.kind()) {
@@ -2464,11 +3589,7 @@ impl<'a> Parser<'a> {
                 let condition = self.parse_statement_expression();
                 let block = self.parse_block_content();
                 let branch_id = self.node_id();
-                let span = Span::new(
-                    self.file,
-                    branch_start,
-                    block.span.end().max(branch_start),
-                );
+                let span = Span::new(self.file, branch_start, block.span.end().max(branch_start));
                 branches.push(WhenBranch {
                     id: branch_id,
                     span,
@@ -2498,9 +3619,12 @@ impl<'a> Parser<'a> {
         let opener = self.current().span;
         self.expect_keyword(Keyword::Repeat);
         let clause = if self.eat_keyword(Keyword::For).is_some() {
-            self.expect_keyword(Keyword::Each);
+            let _ = self.expect_keyword(Keyword::Each);
             let changing = self.eat_keyword(Keyword::Changing).is_some();
-            let variable = self.expect_identifier()?;
+            let Some(variable) = self.expect_identifier() else {
+                let _ = self.parse_terminated_block(opener);
+                return None;
+            };
             if self.eat_keyword(Keyword::In).is_some() {
                 let moving = self.eat_keyword(Keyword::Moving).is_some();
                 let collection = self.parse_statement_expression();
@@ -2524,11 +3648,7 @@ impl<'a> Parser<'a> {
                 let from = self.parse_statement_expression();
                 self.expect_keyword(Keyword::To);
                 let to = self.parse_statement_expression();
-                RepeatClause::Range {
-                    variable,
-                    from,
-                    to,
-                }
+                RepeatClause::Range { variable, from, to }
             } else {
                 let span = self.current().span;
                 let found = self.describe_current();
@@ -2538,7 +3658,7 @@ impl<'a> Parser<'a> {
                     span,
                     "expected `from` or `in`",
                 );
-                let collection = self.empty_deferred_expression();
+                let collection = self.missing_empty_expression();
                 RepeatClause::ForEach {
                     changing,
                     variable,
@@ -2558,7 +3678,7 @@ impl<'a> Parser<'a> {
                 span,
                 "expected `for` or `while`",
             );
-            let condition = self.empty_deferred_expression();
+            let condition = self.missing_empty_expression();
             RepeatClause::While { condition }
         };
         let body = self.parse_terminated_block(opener);
@@ -2575,13 +3695,20 @@ impl<'a> Parser<'a> {
             let case_start = self.current().span.start();
             let case_id = self.node_id();
             self.advance();
-            let pattern = self.parse_deferred_pattern();
+            let pattern = self.parse_pattern();
+            let guard = if self.eat_keyword(Keyword::Guarded).is_some() {
+                let _ = self.expect_keyword(Keyword::By);
+                Some(self.parse_statement_expression())
+            } else {
+                None
+            };
             let block = self.parse_block_content();
             let span = Span::new(self.file, case_start, block.span.end().max(case_start));
             cases.push(InspectCase {
                 id: case_id,
                 span,
                 pattern,
+                guard,
                 block,
             });
         }
@@ -2623,8 +3750,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        self.expect_keyword(Keyword::Otherwise);
-        let handler = self.expect_identifier()?;
+        let _ = self.expect_keyword(Keyword::Otherwise);
+        let handler = self.expect_identifier();
         let otherwise = self.parse_block_content();
         let end_span = if let Some(end) = self.eat_keyword(Keyword::End) {
             Some(end)
@@ -2632,6 +3759,7 @@ impl<'a> Parser<'a> {
             self.missing_end(opener);
             None
         };
+        let handler = handler?;
         Some(AttemptStatement {
             value,
             binding,
@@ -2662,20 +3790,16 @@ impl<'a> Parser<'a> {
         let pointer = self.parse_statement_expression();
         self.expect_keyword(Keyword::As);
         let ty = self.parse_type(TypeContext::default())?;
-        Some(StoreStatement {
-            value,
-            pointer,
-            ty,
-        })
+        Some(StoreStatement { value, pointer, ty })
     }
 
     /// Skips a block-bearing statement starting at its opener keyword, up to
     /// and including its matching `end`. Used at the statement nesting limit so
     /// adversarial nesting is rejected without unbounded recursion.
     fn skip_balanced_construct(&mut self) {
-        let mut depth: u32 = 0;
+        let mut constructs: Vec<bool> = Vec::new();
         while !self.at_eof() {
-            if depth == 0 && self.at_top_level_starter() {
+            if self.at_top_level_starter() {
                 break;
             }
             let keyword = self.keyword();
@@ -2684,25 +3808,26 @@ impl<'a> Parser<'a> {
                     self.tokens[self.pos - 1].kind,
                     TokenKind::Keyword(Keyword::Otherwise)
                 );
-            let closure_block = keyword == Some(Keyword::Taking)
-                && closure_is_block_body(&self.tokens, self.pos);
+            let closure_block =
+                keyword == Some(Keyword::Taking) && closure_is_block_body(&self.tokens, self.pos);
             match keyword {
-                Some(Keyword::When) if !after_otherwise => depth = depth.saturating_add(1),
+                Some(Keyword::When) if !(after_otherwise && constructs.last() == Some(&true)) => {
+                    constructs.push(true);
+                }
                 Some(
                     Keyword::Repeat
                     | Keyword::Inspect
                     | Keyword::Attempt
                     | Keyword::Within
                     | Keyword::Unsafe,
-                ) => depth = depth.saturating_add(1),
-                Some(Keyword::Taking) if closure_block => depth = depth.saturating_add(1),
+                ) => constructs.push(false),
+                Some(Keyword::Taking) if closure_block => constructs.push(false),
                 Some(Keyword::End) => {
-                    if depth == 0 {
+                    if constructs.pop().is_none() {
                         break;
                     }
-                    depth -= 1;
                     self.advance();
-                    if depth == 0 {
+                    if constructs.is_empty() {
                         break;
                     }
                     continue;

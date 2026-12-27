@@ -86,7 +86,12 @@ A value is destroyed when its owner's lifetime ends or its place is overwritten:
      environment, inner value on the last handle for `shared T`;
    - release heap storage for `text`, `list`, `map`, `box`, `shared` control block, etc.
    Dropping a moved/uninitialized place is skipped. Dropping a partially moved
-   aggregate drops only initialized fields.
+   aggregate drops only initialized fields. For a choice/option/result, destruction
+   branches on the active tag and drops only that variant's payload fields; inactive
+   payloads are never destroyed. A non-moving `inspect` of an owning temporary keeps
+   that temporary alive through the case body and drops it at every exit path; a
+   moving `inspect` owns the scrutinee until a case matches (and then through its
+   payload bindings) or destroys it if discarded by `otherwise`.
 3. **`Cleanup`.** `Cleanup` implementors are never Copy. `clean_up` must not `give
    back` a value other than `nothing`, must not return a borrowed view, and is called
    only by drop. A trap inside `clean_up` (or any drop) aborts the process. It is
@@ -165,6 +170,12 @@ re-checks after every optimization pass.
   chain, auto-deref applies); `changing this` methods take an exclusive borrow of a
   mutable place; `owning this` moves the receiver.
 - **Pattern binds:** a non-moving `inspect` binds payloads as `borrowed` views.
+  Moving `inspect` transfers the scrutinee once; non-Copy payload bindings become
+  owned immutable locals and are dropped at case exit unless moved. A guard
+  expression reads bindings only: moving a non-Copy pattern binding out of a guard
+  is forbidden (`E0404`). If a moving-inspect guard fails, bindings do not take
+  ownership and the scrutinee remains intact for later cases; the lowering delays
+  drop-flag activation until a case's pattern and guard succeed.
 - **`this`:** the implicit receiver inside an implementation is a `borrowed` view by
   default; `changing this` is an exclusive view; `owning this` is an owned local.
 
@@ -238,6 +249,25 @@ captures; `external` declarations; type arguments in bounds; `changing` return t
 constants. Borrowed views may not be sent to threads or stored in channels (they are
 not `Sendable`). These restrictions are checked syntactically and during type
 checking.
+
+## 5.6 Boxes
+
+- `box of T` is a unique heap owner. `box(e)` moves/copies `e` into a fresh
+  allocation; `unbox(b)` moves the inner value out and frees the allocation without
+  destroying the inner value. Moving a box transfers the pointer; the source place
+  becomes moved and is never freed by it.
+- Reading through a box auto-derefs for `borrowed T` parameters, field/method
+  access and reads; `changing` access through a box is not available in v0.1 safe
+  code (open the box first with `unbox`/`box(p)`).
+- Dropping a box runs recursive destruction of the inner value and then frees the
+  allocation exactly once. Recursive types must pass through `box of T`; direct
+  value recursion is ill-formed (`E0315`).
+- Allocation failure prints a runtime error and aborts (traps do not run
+  destructors); recoverable failures use `result` values.
+- The SIR verifier checks box liveness path-sensitively: it rejects dereferencing
+  or returning a freed/moved box and rejects double frees on any control-flow
+  path, while drop-glue frees guarded by runtime flags are treated as conditional
+  (trusted by construction because the flag is cleared when the value is moved).
 
 ## 6. Closures and captures
 

@@ -1,6 +1,6 @@
 # Contributing to Sushi
 
-Sushi is in **Phase 2 (compiler frontend)**, currently at milestone 2.2. The Phase 1
+Sushi is in **Phase 2 (compiler frontend)**, completed through milestone 2.5. The Phase 1
 review gate is still open, so compiler work proceeds milestone by milestone with tests
 and honest status notes rather than broad feature claims.
 

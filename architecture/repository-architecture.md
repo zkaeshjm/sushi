@@ -1,9 +1,10 @@
 # Repository architecture
 
-**Status:** Phase 1 architecture; Phase 2 implementation has begun. Milestones 2.0–2.2
-created the `compiler/` Rust workspace with the `sushi-source`,
-`sushi-diagnostics` and `sushi-syntax` crates and their tests; `sushi-syntax` now
-contains the lexer, untyped AST and declaration/type parser. The other future
+**Status:** Phase 1 architecture; Phase 2 complete and Phase 3 core implemented.
+The `compiler/` Rust workspace now has `sushi-source`, `sushi-diagnostics`,
+`sushi-syntax`, `sushi-hir`, `sushi-types` and `sushi-ownership`; the frontend
+covers parsing, module interfaces, type/generic/exhaustiveness checking and
+ownership/borrow/region checks. The other future
 top-level areas (`runtime/`, `standard-library/`, `tools/`, `tests/`, `benchmarks/`,
 `documentation/`) still contain only placeholder
 READMEs; the remaining subdirectories shown below will be populated during their

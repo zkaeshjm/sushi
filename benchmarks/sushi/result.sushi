@@ -1,0 +1,22 @@
+define divide_safe with a as whole number and b as whole number giving result of whole number or whole number
+    when b is equal to 0
+        give back failure(100)
+    end
+    give back success(a divided by b)
+end
+
+define compute with value as whole number giving whole number
+    attempt divide_safe(value, value modulo 4) as quotient
+    otherwise problem
+        give back problem
+    end
+    give back quotient plus 1
+end
+
+define main giving nothing
+    remember total as whole number = 0
+    repeat for each i from 0 to 3999999
+        set total to total plus compute(i)
+    end
+    show total
+end

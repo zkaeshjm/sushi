@@ -1,10 +1,13 @@
 # Compiler architecture
 
-**Status:** Phase 1 architecture, with Phase 2 implementation in progress. Milestones
-2.0–2.2 implement the Rust workspace under `compiler/` plus the `sushi-source`,
-`sushi-diagnostics` and `sushi-syntax` crates (source manager, diagnostics, lexer,
-untyped AST and declaration/type parser); the remaining pipeline stages and crates are
-architectural plans only.
+**Status:** Phases 2–3 core implemented plus Phase 4 native core and the algebraic-types
+milestone. The Rust workspace under `compiler/` contains `sushi-source`,
+`sushi-diagnostics`, `sushi-syntax`, `sushi-hir`, `sushi-types`, `sushi-ownership`,
+`sushi-ir`, `sushi-opt`, `sushi-lower`, `sushi-llvm`, `sushi-runtime` and
+`sushi-driver`: source manager, diagnostics, lexer/parser/debug printer, HIR/name
+resolution, type checking, CFG ownership/borrow analysis, SIR with structural/
+ownership/variant verification, lowering, optimizer, textual LLVM 18 backend, runtime
+subset and CLI. Collections/boxes/closures/imports and full Phase 4.5–8 remain plans.
 
 ## 1. Pipeline
 
@@ -102,8 +105,11 @@ source → syntax → hir → types → ownership → ir → opt → llvm → dr
 
 Milestone 2.0 created `compiler/crates/sushi-source` and
 `compiler/crates/sushi-diagnostics`; milestone 2.1 added the `sushi-syntax` lexer;
-milestone 2.2 added the untyped AST and declaration/type parser (statement and
-expression parsing follow in milestones 2.3–2.5). The remaining crates in this layout are
+milestone 2.2 added the untyped AST and declaration/type parser; milestone 2.3 added
+statement/block parsing and the canonical debug printer; milestone 2.4 added
+expression, place and pattern parsing, completing the untyped frontend; milestone 2.5
+added multi-diagnostic recovery coverage and the manifest-driven syntax conformance
+runner. The remaining crates in this layout are
 added as their milestones begin. The frontend crates (`sushi-source`, `sushi-syntax`,
 `sushi-hir`, `sushi-types`) are pure Rust with no LLVM dependency and must remain
 independently testable and fuzzable.
@@ -126,11 +132,20 @@ independently testable and fuzzable.
 - Error recovery: synchronize at statement keywords, `end`, top-level declaration
   keywords; produce multiple diagnostics per file where safe.
 - Produces an untyped AST with stable node IDs for later side tables.
-- Milestone 2.2 implements declarations, signatures, the full type grammar and raw
-  span capture for bodies, constant initialisers and array-length expressions, with
-  declarations/types parsed before statements and expressions (milestones 2.3–2.4).
-  Syntax diagnostics use `E0100`–`E0106`; the parser bounds type nesting at 64 levels
-  to avoid stack exhaustion on adversarial input.
+- Milestone 2.2 implemented declarations, signatures and the full type grammar;
+  milestone 2.3 implemented all statement forms and blocks; milestone 2.4 implements
+  the full expression grammar (precedence climbing, prefix `not` binding, single
+  non-associative comparisons, calls with named arguments, collections, closures,
+  pointer/conversion primaries and postfix chains), places and the full pattern
+  grammar. The parser bounds type, statement, expression and pattern nesting at 64
+  levels (`E0106`) so adversarial input produces diagnostics instead of stack
+  exhaustion; delimited over-deep expressions recover to their closer, over-deep
+  patterns are skipped iteratively, and `Missing` placeholders appear only in parses
+  with diagnostics. Syntax diagnostics use `E0100`–`E0108` (`E0108` expected place).
+  `debug_print(module, _source)` emits canonical parseable Sushi for round-trip tests
+  from AST nodes, printing expressions, places and patterns canonically with explicit
+  AST parentheses and decimal points; non-documentation comments (including comments
+  inside expressions) are not represented and are dropped.
 
 ### 4.3 Name resolution
 - Loads root module plus imported modules; builds a module graph; rejects import
@@ -297,7 +312,7 @@ library into produced executables. Components:
 | Layer | Method |
 | --- | --- |
 | Lexer | unit tests per token/escape/error; property test: arbitrary bytes never panic/loop; fuzz target |
-| Parser | golden AST snapshots; positive/negative grammar cases; property: parser terminates on bounded nesting, produces valid spans/IDs; deterministic fuzz-smoke (milestone 2.2 covers declarations/types; body/expression coverage follows) |
+| Parser | golden AST snapshots; positive/negative grammar cases; property: parser terminates on bounded nesting, produces valid spans/IDs; deterministic fuzz-smoke (including no `Missing` nodes without diagnostics); debug-printer round-trip tests; manifest-driven conformance runner (milestone 2.5 covers declarations, types, statements, expressions, places and patterns across all 36 example files and every lexical/parser diagnostic code) |
 | Resolution/types | table-driven positive/negative cases with expected diagnostic codes; inference property tests; exhaustiveness property tests |
 | Ownership/borrows | hand-written matrix of legal/illegal programs; negative tests for UAF/double-free/dangling/aliasing; property tests for CFG dataflow monotonicity |
 | SIR/opt | verifier after every pass; snapshot tests; property: optimized SIR preserves semantics on test interpreter; fuzz SIR builder |

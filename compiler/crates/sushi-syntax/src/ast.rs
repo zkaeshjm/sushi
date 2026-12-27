@@ -1,11 +1,9 @@
-//! Untyped abstract syntax tree for Sushi declarations, types and statements.
+//! Untyped abstract syntax tree for Sushi declarations, types, statements,
+//! expressions and patterns.
 //!
-//! Milestone 2.3 covers top-level declarations, signatures, the full type
-//! grammar and structured statement blocks. Expression positions (constant
-//! initialisers, `array ... with <expression>`, statement headers and bodies)
-//! and `inspect` case patterns are still represented by exact source spans;
-//! milestone 2.4 replaces those deferred regions with expression and pattern
-//! nodes.
+//! Milestone 2.4 replaces the deferred expression and pattern regions of
+//! milestone 2.3 with real expression, place and pattern nodes covering the
+//! full grammar in `specification/grammar.ebnf` §7–§8.
 //!
 //! Every AST node carries a stable, per-parse [`NodeId`] and a [`Span`]. The AST
 //! is immutable after parsing. Later phases such as name resolution attach
@@ -426,8 +424,8 @@ pub struct ConstantDeclaration {
     pub name: Identifier,
     /// The optional explicit type after `as`.
     pub ty: Option<Type>,
-    /// The unparsed initialiser expression after `=`.
-    pub value: DeferredExpression,
+    /// The initialiser expression after `=`.
+    pub value: Expression,
 }
 
 /// A module import `use module name [from "path"] [as alias]`.
@@ -520,8 +518,8 @@ pub enum TypeKind {
     Array {
         /// Element type.
         element: Box<Type>,
-        /// Unparsed compile-time length expression.
-        length: DeferredExpression,
+        /// Compile-time length expression.
+        length: Box<Expression>,
     },
     /// `box of T`
     Boxed(Box<Type>),
@@ -545,32 +543,416 @@ pub enum TypeKind {
     },
 }
 
-/// A source region whose expression syntax is parsed in a later milestone.
+/// A decoded decimal literal (IEEE-754 binary64).
 ///
-/// `span` is the exact byte range of the tokens captured in a constant
-/// initialiser, an array length, a statement header or a statement body
-/// expression. It is empty when the parser reported a missing expression. The
-/// tokens are not validated here; milestone 2.4 will replace this node with a
-/// real expression AST.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DeferredExpression {
-    /// Stable node identifier.
-    pub id: NodeId,
-    /// Byte range of the captured token sequence (possibly empty).
-    pub span: Span,
+/// Equality compares the IEEE-754 bit pattern so the AST can derive [`Eq`].
+/// Literals are never NaN or infinite (the lexer rejects them); the only
+/// non-negative zero is produced by the lexer, and negation is represented by
+/// a separate unary `minus` node or pattern flag.
+#[derive(Copy, Clone, Debug)]
+pub struct DecimalValue(f64);
+
+impl DecimalValue {
+    /// Wraps a decoded finite decimal literal.
+    #[must_use]
+    pub const fn from_f64(value: f64) -> Self {
+        Self(value)
+    }
+
+    /// Returns the wrapped value.
+    #[must_use]
+    pub const fn to_f64(self) -> f64 {
+        self.0
+    }
 }
 
-/// A source region whose pattern syntax is parsed in a later milestone.
-///
-/// `span` is the exact byte range of the pattern tokens in an `inspect` case.
-/// It is empty when the parser reported a missing pattern. The tokens are not
-/// validated here; milestone 2.4 replaces this node with a real pattern AST.
+impl PartialEq for DecimalValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for DecimalValue {}
+
+/// A literal expression value.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DeferredPattern {
+pub enum Literal {
+    /// An integer literal (non-negative; unary `minus` is a separate node).
+    Integer(u64),
+    /// A decimal literal (non-negative; unary `minus` is a separate node).
+    Decimal(DecimalValue),
+    /// A decoded text literal.
+    Text(String),
+    /// `true` or `false`.
+    Truth(bool),
+    /// `nothing`.
+    Nothing,
+    /// `none`.
+    None,
+}
+
+/// An expression node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Expression {
     /// Stable node identifier.
     pub id: NodeId,
-    /// Byte range of the captured token sequence (possibly empty).
+    /// Covers the entire expression.
     pub span: Span,
+    /// The expression form.
+    pub kind: ExpressionKind,
+}
+
+/// Syntactic forms of Sushi expressions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExpressionKind {
+    /// A placeholder produced after a syntax error; never present in a
+    /// diagnostic-free parse.
+    Missing,
+    /// A literal value.
+    Literal(Literal),
+    /// `this`.
+    This,
+    /// A bare identifier or path head.
+    Identifier(Identifier),
+    /// `( expression )`.
+    Parenthesized(Box<Expression>),
+    /// `[ entries ]`, either a list or map literal.
+    Collection(Vec<CollectionEntry>),
+    /// `taking ... giving ...` or `taking ... block end`.
+    Closure(ClosureExpression),
+    /// `some(e)`.
+    Some(Box<Expression>),
+    /// `success(e)`.
+    Success(Box<Expression>),
+    /// `failure(e)`.
+    Failure(Box<Expression>),
+    /// `box(e)`.
+    Boxed(Box<Expression>),
+    /// `unbox(e)`.
+    Unboxed(Box<Expression>),
+    /// `address of place`.
+    AddressOf(Place),
+    /// `load expression as Type`.
+    Load {
+        /// The address expression.
+        value: Box<Expression>,
+        /// The loaded type.
+        ty: Type,
+    },
+    /// `null pointer to Type`.
+    NullPointer {
+        /// The pointee type.
+        ty: Type,
+    },
+    /// `convert expression to Type`.
+    Convert {
+        /// The value being converted.
+        value: Box<Expression>,
+        /// The target type.
+        ty: Type,
+    },
+    /// A call or structure/choice constructor with positional and/or named
+    /// arguments. The semantic phase decides which name is callable.
+    Call {
+        /// The callee, path head or method receiver chain.
+        callee: Box<Expression>,
+        /// Arguments in source order.
+        arguments: Vec<Argument>,
+    },
+    /// `receiver.field`, including paths such as `Shape.circle`.
+    Field {
+        /// The receiver expression.
+        receiver: Box<Expression>,
+        /// The field, case or path segment.
+        field: Identifier,
+    },
+    /// `receiver[index]`.
+    Index {
+        /// The indexed receiver.
+        receiver: Box<Expression>,
+        /// The index expression.
+        index: Box<Expression>,
+    },
+    /// A prefix unary operation.
+    Unary {
+        /// The unary operator.
+        operator: UnaryOperator,
+        /// The operand.
+        operand: Box<Expression>,
+    },
+    /// A binary operation or comparison.
+    Binary {
+        /// The binary operator.
+        operator: BinaryOperator,
+        /// The left operand.
+        left: Box<Expression>,
+        /// The right operand.
+        right: Box<Expression>,
+    },
+}
+
+/// Prefix unary operators.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum UnaryOperator {
+    /// `not` (logical negation, binds looser than comparison).
+    Not,
+    /// `minus` (arithmetic negation).
+    Negate,
+    /// `bitwise not`.
+    BitwiseNot,
+}
+
+impl UnaryOperator {
+    /// Returns the canonical source spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Not => "not",
+            Self::Negate => "minus",
+            Self::BitwiseNot => "bitwise not",
+        }
+    }
+}
+
+/// Binary operators and comparisons, including their precedence order.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum BinaryOperator {
+    /// `or`
+    Or,
+    /// `and`
+    And,
+    /// `bitwise or`
+    BitwiseOr,
+    /// `bitwise exclusive or`
+    BitwiseExclusiveOr,
+    /// `bitwise and`
+    BitwiseAnd,
+    /// `shifted left by`
+    ShiftLeft,
+    /// `shifted right by`
+    ShiftRight,
+    /// `joined with`
+    JoinedWith,
+    /// `plus`
+    Add,
+    /// `minus`
+    Subtract,
+    /// `multiplied by`
+    Multiply,
+    /// `divided by`
+    Divide,
+    /// `modulo`
+    Modulo,
+    /// `is equal to`
+    Equal,
+    /// `is not equal to`
+    NotEqual,
+    /// `is less than`
+    LessThan,
+    /// `is greater than`
+    GreaterThan,
+    /// `is at most`
+    AtMost,
+    /// `is at least`
+    AtLeast,
+}
+
+impl BinaryOperator {
+    /// Returns the canonical source spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Or => "or",
+            Self::And => "and",
+            Self::BitwiseOr => "bitwise or",
+            Self::BitwiseExclusiveOr => "bitwise exclusive or",
+            Self::BitwiseAnd => "bitwise and",
+            Self::ShiftLeft => "shifted left by",
+            Self::ShiftRight => "shifted right by",
+            Self::JoinedWith => "joined with",
+            Self::Add => "plus",
+            Self::Subtract => "minus",
+            Self::Multiply => "multiplied by",
+            Self::Divide => "divided by",
+            Self::Modulo => "modulo",
+            Self::Equal => "is equal to",
+            Self::NotEqual => "is not equal to",
+            Self::LessThan => "is less than",
+            Self::GreaterThan => "is greater than",
+            Self::AtMost => "is at most",
+            Self::AtLeast => "is at least",
+        }
+    }
+
+    /// Returns whether the operator is a comparison (non-associative).
+    #[must_use]
+    pub const fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Equal
+                | Self::NotEqual
+                | Self::LessThan
+                | Self::GreaterThan
+                | Self::AtMost
+                | Self::AtLeast
+        )
+    }
+}
+
+/// One entry of a list or map literal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CollectionEntry {
+    /// Stable node identifier.
+    pub id: NodeId,
+    /// Covers the entry including `: value` when present.
+    pub span: Span,
+    /// The element expression, or the key expression of a map entry.
+    pub element: Expression,
+    /// The value expression of a `key : value` map entry.
+    pub value: Option<Expression>,
+}
+
+/// One call argument.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Argument {
+    /// Stable node identifier.
+    pub id: NodeId,
+    /// Covers `name = value` or just `value`.
+    pub span: Span,
+    /// The argument name for a named argument such as `first = 1`.
+    pub name: Option<Identifier>,
+    /// The argument value expression.
+    pub value: Expression,
+}
+
+/// A closure expression.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClosureExpression {
+    /// Closure parameters after `taking`, separated by `and`.
+    pub parameters: Vec<ClosureParameter>,
+    /// The closure body.
+    pub body: ClosureBody,
+}
+
+/// One closure parameter `name [as Type]`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClosureParameter {
+    /// Stable node identifier.
+    pub id: NodeId,
+    /// Covers the parameter name through its optional type.
+    pub span: Span,
+    /// The parameter name.
+    pub name: Identifier,
+    /// The optional explicit parameter type.
+    pub ty: Option<Type>,
+}
+
+/// The body of a closure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClosureBody {
+    /// `giving expression`.
+    Expression(Box<Expression>),
+    /// A block terminated by `end`.
+    Block(Block),
+}
+
+/// A place expression as accepted by `set` and `address of`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Place {
+    /// Stable node identifier.
+    pub id: NodeId,
+    /// Covers the entire place.
+    pub span: Span,
+    /// The place form.
+    pub kind: PlaceKind,
+}
+
+/// Syntactic forms of places.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PlaceKind {
+    /// A placeholder produced after a syntax error.
+    Missing,
+    /// `this`.
+    This,
+    /// A local, field base or module/path head identifier.
+    Identifier(Identifier),
+    /// `base.field`.
+    Field {
+        /// The base place.
+        base: Box<Place>,
+        /// The field name.
+        field: Identifier,
+    },
+    /// `base[index]`.
+    Index {
+        /// The base place.
+        base: Box<Place>,
+        /// The index expression.
+        index: Box<Expression>,
+    },
+}
+
+/// A pattern node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Pattern {
+    /// Stable node identifier.
+    pub id: NodeId,
+    /// Covers the entire pattern.
+    pub span: Span,
+    /// The pattern form.
+    pub kind: PatternKind,
+}
+
+/// Syntactic forms of patterns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PatternKind {
+    /// A placeholder produced after a syntax error.
+    Missing,
+    /// `box(pattern)`.
+    Box(Box<Pattern>),
+    /// `some(pattern)`.
+    Some(Box<Pattern>),
+    /// `none`.
+    None,
+    /// `success(pattern)`.
+    Success(Box<Pattern>),
+    /// `failure(pattern)`.
+    Failure(Box<Pattern>),
+    /// A qualified choice pattern `Choice.case`, optionally with payload
+    /// patterns `Choice.case(p1, ...)`.
+    Constructor {
+        /// The qualified choice/case path with at least two segments.
+        name: QualifiedName,
+        /// Payload subpatterns (empty for a zero-field case).
+        arguments: Vec<Pattern>,
+    },
+    /// A literal pattern.
+    Literal(PatternLiteral),
+    /// A bare identifier binding pattern.
+    Identifier(Identifier),
+}
+
+/// A literal pattern value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PatternLiteral {
+    /// An optionally negated integer literal.
+    Integer {
+        /// Whether the literal is prefixed by `minus`.
+        negative: bool,
+        /// The non-negative literal magnitude.
+        value: u64,
+    },
+    /// An optionally negated decimal literal.
+    Decimal {
+        /// Whether the literal is prefixed by `minus`.
+        negative: bool,
+        /// The non-negative literal magnitude.
+        value: DecimalValue,
+    },
+    /// A text literal pattern.
+    Text(String),
+    /// `true` or `false`.
+    Truth(bool),
 }
 
 /// A block of statements.
@@ -613,9 +995,9 @@ pub enum StatementKind {
     /// `set place to expression`
     Set(SetStatement),
     /// `show expression`
-    Show(DeferredExpression),
+    Show(Expression),
     /// `give back [expression]`
-    GiveBack(Option<DeferredExpression>),
+    GiveBack(Option<Expression>),
     /// `when ... otherwise when ... otherwise ... end`
     When(WhenStatement),
     /// `repeat ... end`
@@ -635,7 +1017,7 @@ pub enum StatementKind {
     /// `store value into place as Type`
     Store(StoreStatement),
     /// An expression used as a statement.
-    Expression(DeferredExpression),
+    Expression(Expression),
 }
 
 /// `remember` local binding declaration.
@@ -646,16 +1028,16 @@ pub struct RememberStatement {
     /// The optional explicit type after `as`.
     pub ty: Option<Type>,
     /// The initialiser expression after `=`.
-    pub value: DeferredExpression,
+    pub value: Expression,
 }
 
 /// `set place to value` assignment.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SetStatement {
-    /// The deferred place expression before `to`.
-    pub target: DeferredExpression,
-    /// The deferred value expression after `to`.
-    pub value: DeferredExpression,
+    /// The place expression before `to`.
+    pub target: Place,
+    /// The value expression after `to`.
+    pub value: Expression,
 }
 
 /// One `when` or `otherwise when` branch.
@@ -665,8 +1047,8 @@ pub struct WhenBranch {
     pub id: NodeId,
     /// Covers the branch keyword through its body, up to the next clause.
     pub span: Span,
-    /// The deferred condition after `when`.
-    pub condition: DeferredExpression,
+    /// The condition after `when`.
+    pub condition: Expression,
     /// The branch body.
     pub block: Block,
 }
@@ -700,9 +1082,9 @@ pub enum RepeatClause {
         /// The loop variable.
         variable: Identifier,
         /// The lower bound expression.
-        from: DeferredExpression,
+        from: Expression,
         /// The inclusive upper bound expression.
-        to: DeferredExpression,
+        to: Expression,
     },
     /// `for each [changing] name in [moving] expression`
     ForEach {
@@ -713,12 +1095,12 @@ pub enum RepeatClause {
         /// Whether the iterated collection is moved into the loop.
         moving: bool,
         /// The iterated collection expression.
-        collection: DeferredExpression,
+        collection: Expression,
     },
     /// `while condition`
     While {
         /// The loop condition expression.
-        condition: DeferredExpression,
+        condition: Expression,
     },
 }
 
@@ -729,8 +1111,10 @@ pub struct InspectCase {
     pub id: NodeId,
     /// Covers `case` through the case body, up to the next clause.
     pub span: Span,
-    /// The deferred pattern after `case`.
-    pub pattern: DeferredPattern,
+    /// The pattern after `case`.
+    pub pattern: Pattern,
+    /// Optional guard condition after `guarded by`.
+    pub guard: Option<Expression>,
     /// The case body.
     pub block: Block,
 }
@@ -740,8 +1124,8 @@ pub struct InspectCase {
 pub struct InspectStatement {
     /// Whether the scrutinee is consumed (`inspect moving`).
     pub moving: bool,
-    /// The deferred scrutinee expression.
-    pub value: DeferredExpression,
+    /// The scrutinee expression.
+    pub value: Expression,
     /// At least one `case` clause.
     pub cases: Vec<InspectCase>,
     /// The optional final `otherwise` block.
@@ -753,8 +1137,8 @@ pub struct InspectStatement {
 /// `attempt` statement for handling a `result` value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttemptStatement {
-    /// The deferred result expression.
-    pub value: DeferredExpression,
+    /// The result expression.
+    pub value: Expression,
     /// The optional success binding after `as`.
     pub binding: Option<Identifier>,
     /// The failure binding after `otherwise`.
@@ -768,10 +1152,10 @@ pub struct AttemptStatement {
 /// `store value into pointer as Type` unsafe statement.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoreStatement {
-    /// The deferred value expression before `into`.
-    pub value: DeferredExpression,
-    /// The deferred pointer expression before `as`.
-    pub pointer: DeferredExpression,
+    /// The value expression before `into`.
+    pub value: Expression,
+    /// The pointer expression before `as`.
+    pub pointer: Expression,
     /// The type written after `as`.
     pub ty: Type,
 }

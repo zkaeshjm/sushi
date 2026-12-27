@@ -3,12 +3,15 @@ use std::collections::BTreeSet;
 use sushi_diagnostics::Severity;
 use sushi_source::{FileId, SourceError, SourceMap, Span};
 use sushi_syntax::ast::{
-    Block, CaseDeclaration, CaseField, ChoiceDeclaration, ConstantDeclaration, ContractDeclaration,
-    ContractType, Declaration, DeclarationKind, DeferredExpression, ExternalDeclaration,
+    Argument, AttemptStatement, Block, CaseDeclaration, CaseField, ChoiceDeclaration, ClosureBody,
+    ClosureExpression, ClosureParameter, CollectionEntry, ConstantDeclaration, ContractDeclaration,
+    ContractType, Declaration, DeclarationKind, Expression, ExpressionKind, ExternalDeclaration,
     FieldDeclaration, FunctionDeclaration, GenericParameters, Identifier,
-    ImplementationDeclaration, ImportDeclaration, MethodDefinition, MethodParameter,
-    MethodSignature, Module, Parameter, QualifiedName, ReceiverParameter, StructureDeclaration,
-    TextLiteral, Type, TypeKind, TypeParameter,
+    ImplementationDeclaration, ImportDeclaration, InspectCase, InspectStatement, MethodDefinition,
+    MethodParameter, MethodSignature, Module, Parameter, Pattern, PatternKind, Place, PlaceKind,
+    QualifiedName, ReceiverParameter, RememberStatement, RepeatClause, RepeatStatement,
+    SetStatement, Statement, StatementKind, StoreStatement, StructureDeclaration, TextLiteral,
+    Type, TypeKind, TypeParameter, WhenBranch, WhenStatement,
 };
 use sushi_syntax::{ParseOutput, parse, parse_file};
 
@@ -45,6 +48,7 @@ struct Collector<'a> {
     file: FileId,
     len: u32,
     ids: BTreeSet<u32>,
+    saw_missing: bool,
 }
 
 impl<'a> Collector<'a> {
@@ -54,6 +58,7 @@ impl<'a> Collector<'a> {
             file,
             len: u32::try_from(source.len()).expect("fuzz inputs are small"),
             ids: BTreeSet::new(),
+            saw_missing: false,
         }
     }
 
@@ -231,7 +236,7 @@ impl<'a> Collector<'a> {
         if let Some(ty) = &constant.ty {
             self.ty(ty);
         }
-        self.deferred_expression(&constant.value);
+        self.expression(&constant.value);
     }
 
     fn import(&mut self, import: &ImportDeclaration) {
@@ -253,16 +258,251 @@ impl<'a> Collector<'a> {
         self.ty(&external.result);
     }
 
-    fn deferred_expression(&mut self, expression: &DeferredExpression) {
+    fn expression(&mut self, expression: &Expression) {
         self.check_id(expression.id.raw(), expression.span);
+        match &expression.kind {
+            ExpressionKind::Missing => self.saw_missing = true,
+            ExpressionKind::Literal(_) | ExpressionKind::This | ExpressionKind::Identifier(_) => {
+                if let ExpressionKind::Identifier(identifier) = &expression.kind {
+                    self.identifier(identifier);
+                }
+            }
+            ExpressionKind::Parenthesized(inner)
+            | ExpressionKind::Some(inner)
+            | ExpressionKind::Success(inner)
+            | ExpressionKind::Failure(inner)
+            | ExpressionKind::Boxed(inner)
+            | ExpressionKind::Unboxed(inner) => self.expression(inner),
+            ExpressionKind::Collection(entries) => {
+                for entry in entries {
+                    self.collection_entry(entry);
+                }
+            }
+            ExpressionKind::Closure(closure) => self.closure(closure),
+            ExpressionKind::AddressOf(place) => self.place(place),
+            ExpressionKind::Load { value, ty } | ExpressionKind::Convert { value, ty } => {
+                self.expression(value);
+                self.ty(ty);
+            }
+            ExpressionKind::NullPointer { ty } => self.ty(ty),
+            ExpressionKind::Call { callee, arguments } => {
+                self.expression(callee);
+                for argument in arguments {
+                    self.argument(argument);
+                }
+            }
+            ExpressionKind::Field { receiver, field } => {
+                self.expression(receiver);
+                self.identifier(field);
+            }
+            ExpressionKind::Index { receiver, index } => {
+                self.expression(receiver);
+                self.expression(index);
+            }
+            ExpressionKind::Unary { operand, .. } => self.expression(operand),
+            ExpressionKind::Binary { left, right, .. } => {
+                self.expression(left);
+                self.expression(right);
+            }
+        }
+    }
+
+    fn collection_entry(&mut self, entry: &CollectionEntry) {
+        self.check_id(entry.id.raw(), entry.span);
+        self.expression(&entry.element);
+        if let Some(value) = &entry.value {
+            self.expression(value);
+        }
+    }
+
+    fn argument(&mut self, argument: &Argument) {
+        self.check_id(argument.id.raw(), argument.span);
+        if let Some(name) = &argument.name {
+            self.identifier(name);
+        }
+        self.expression(&argument.value);
+    }
+
+    fn closure(&mut self, closure: &ClosureExpression) {
+        for parameter in &closure.parameters {
+            self.closure_parameter(parameter);
+        }
+        match &closure.body {
+            ClosureBody::Expression(expression) => self.expression(expression),
+            ClosureBody::Block(block) => self.block(block),
+        }
+    }
+
+    fn closure_parameter(&mut self, parameter: &ClosureParameter) {
+        self.check_id(parameter.id.raw(), parameter.span);
+        self.identifier(&parameter.name);
+        if let Some(ty) = &parameter.ty {
+            self.ty(ty);
+        }
+    }
+
+    fn place(&mut self, place: &Place) {
+        self.check_id(place.id.raw(), place.span);
+        match &place.kind {
+            PlaceKind::Missing => self.saw_missing = true,
+            PlaceKind::This => {}
+            PlaceKind::Identifier(identifier) => self.identifier(identifier),
+            PlaceKind::Field { base, field } => {
+                self.place(base);
+                self.identifier(field);
+            }
+            PlaceKind::Index { base, index } => {
+                self.place(base);
+                self.expression(index);
+            }
+        }
+    }
+
+    fn pattern(&mut self, pattern: &Pattern) {
+        self.check_id(pattern.id.raw(), pattern.span);
+        match &pattern.kind {
+            PatternKind::Missing => self.saw_missing = true,
+            PatternKind::None | PatternKind::Literal(_) => {}
+            PatternKind::Box(inner)
+            | PatternKind::Some(inner)
+            | PatternKind::Success(inner)
+            | PatternKind::Failure(inner) => self.pattern(inner),
+            PatternKind::Constructor { name, arguments } => {
+                self.qualified_name(name);
+                for argument in arguments {
+                    self.pattern(argument);
+                }
+            }
+            PatternKind::Identifier(identifier) => self.identifier(identifier),
+        }
     }
 
     fn block(&mut self, block: &Block) {
         self.check_id(block.id.raw(), block.span);
-        self.check_span(block.content_span);
         if let Some(end) = block.end_span {
             self.check_span(end);
         }
+        for statement in &block.statements {
+            self.statement(statement);
+        }
+    }
+
+    fn statement(&mut self, statement: &Statement) {
+        self.check_id(statement.id.raw(), statement.span);
+        match &statement.kind {
+            StatementKind::Remember(remember) => self.remember(remember),
+            StatementKind::Set(set) => self.set(set),
+            StatementKind::Show(expression) => self.expression(expression),
+            StatementKind::GiveBack(expression) => {
+                if let Some(expression) = expression {
+                    self.expression(expression);
+                }
+            }
+            StatementKind::When(when) => self.when(when),
+            StatementKind::Repeat(repeat) => self.repeat(repeat),
+            StatementKind::Inspect(inspect) => self.inspect(inspect),
+            StatementKind::Attempt(attempt) => self.attempt(attempt),
+            StatementKind::WithinScratch(block) | StatementKind::Unsafe(block) => {
+                self.block(block);
+            }
+            StatementKind::StopRepeating | StatementKind::ContinueRepeating => {}
+            StatementKind::Store(store) => self.store(store),
+            StatementKind::Expression(expression) => self.expression(expression),
+        }
+    }
+
+    fn remember(&mut self, remember: &RememberStatement) {
+        self.identifier(&remember.name);
+        if let Some(ty) = &remember.ty {
+            self.ty(ty);
+        }
+        self.expression(&remember.value);
+    }
+
+    fn set(&mut self, set: &SetStatement) {
+        self.place(&set.target);
+        self.expression(&set.value);
+    }
+
+    fn when_branch(&mut self, branch: &WhenBranch) {
+        self.check_id(branch.id.raw(), branch.span);
+        self.expression(&branch.condition);
+        self.block(&branch.block);
+    }
+
+    fn when(&mut self, when: &WhenStatement) {
+        assert!(!when.branches.is_empty(), "when has at least one branch");
+        for branch in &when.branches {
+            self.when_branch(branch);
+        }
+        if let Some(otherwise) = &when.otherwise {
+            self.block(otherwise);
+        }
+        if let Some(end) = when.end_span {
+            self.check_span(end);
+        }
+    }
+
+    fn repeat(&mut self, repeat: &RepeatStatement) {
+        match &repeat.clause {
+            RepeatClause::Range { variable, from, to } => {
+                self.identifier(variable);
+                self.expression(from);
+                self.expression(to);
+            }
+            RepeatClause::ForEach {
+                variable,
+                collection,
+                ..
+            } => {
+                self.identifier(variable);
+                self.expression(collection);
+            }
+            RepeatClause::While { condition } => self.expression(condition),
+        }
+        self.block(&repeat.body);
+    }
+
+    fn inspect_case(&mut self, case: &InspectCase) {
+        self.check_id(case.id.raw(), case.span);
+        self.pattern(&case.pattern);
+        if let Some(guard) = &case.guard {
+            self.expression(guard);
+        }
+        self.block(&case.block);
+    }
+
+    fn inspect(&mut self, inspect: &InspectStatement) {
+        self.expression(&inspect.value);
+        // Recovered ASTs may have no cases when the parser reported the
+        // required `case` clause as missing.
+        for case in &inspect.cases {
+            self.inspect_case(case);
+        }
+        if let Some(otherwise) = &inspect.otherwise {
+            self.block(otherwise);
+        }
+        if let Some(end) = inspect.end_span {
+            self.check_span(end);
+        }
+    }
+
+    fn attempt(&mut self, attempt: &AttemptStatement) {
+        self.expression(&attempt.value);
+        if let Some(binding) = &attempt.binding {
+            self.identifier(binding);
+        }
+        self.identifier(&attempt.handler);
+        self.block(&attempt.otherwise);
+        if let Some(end) = attempt.end_span {
+            self.check_span(end);
+        }
+    }
+
+    fn store(&mut self, store: &StoreStatement) {
+        self.expression(&store.value);
+        self.expression(&store.pointer);
+        self.ty(&store.ty);
     }
 
     fn ty(&mut self, ty: &Type) {
@@ -285,7 +525,7 @@ impl<'a> Collector<'a> {
             }
             TypeKind::Array { element, length } => {
                 self.ty(element);
-                self.deferred_expression(length);
+                self.expression(length);
             }
             TypeKind::Function { parameters, result } => {
                 for parameter in parameters {
@@ -342,6 +582,12 @@ fn check_invariants(source: &str, file: FileId, output: &ParseOutput) {
     collector.module(&output.module);
     assert_eq!(output.module.id.raw(), 0, "the module is node 0");
     assert!(!collector.ids.is_empty());
+    if output.diagnostics.is_empty() {
+        assert!(
+            !collector.saw_missing,
+            "diagnostic-free parses must not contain Missing placeholder nodes"
+        );
+    }
 
     let mut previous_start = 0_u32;
     for diagnostic in output.diagnostics.iter() {
@@ -424,6 +670,28 @@ fn fuzz_smoke_declaration_token_soup_preserves_invariants() {
         "attempt ",
         "within ",
         "unsafe ",
+        "remember ",
+        "set ",
+        "show ",
+        "give ",
+        "back ",
+        "stop ",
+        "continue ",
+        "repeating ",
+        "store ",
+        "into ",
+        "for ",
+        "each ",
+        "while ",
+        "in ",
+        "moving ",
+        "scratch ",
+        "region ",
+        "load ",
+        "address ",
+        "convert ",
+        "not ",
+        "minus ",
         "taking ",
         "this ",
         "changing ",

@@ -195,7 +195,7 @@ inspect_statement     = "inspect" , [ "moving" ] , expression ,
                         case_clause , { case_clause } ,
                         [ "otherwise" , block ] , "end" ;
 
-case_clause           = "case" , pattern , block ;
+case_clause           = "case" , pattern , [ "guarded" , "by" , expression ] , block ;
 
 attempt_statement     = "attempt" , expression , [ "as" , identifier ] ,
                         "otherwise" , identifier , block , "end" ;

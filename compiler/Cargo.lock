@@ -10,6 +10,82 @@ dependencies = [
 ]
 
 [[package]]
+name = "sushi-driver"
+version = "0.1.0"
+dependencies = [
+ "sushi-diagnostics",
+ "sushi-hir",
+ "sushi-ir",
+ "sushi-llvm",
+ "sushi-lower",
+ "sushi-opt",
+ "sushi-ownership",
+ "sushi-runtime",
+ "sushi-source",
+ "sushi-syntax",
+ "sushi-types",
+]
+
+[[package]]
+name = "sushi-hir"
+version = "0.1.0"
+dependencies = [
+ "sushi-diagnostics",
+ "sushi-source",
+ "sushi-syntax",
+]
+
+[[package]]
+name = "sushi-ir"
+version = "0.1.0"
+dependencies = [
+ "sushi-diagnostics",
+ "sushi-hir",
+ "sushi-source",
+]
+
+[[package]]
+name = "sushi-llvm"
+version = "0.1.0"
+dependencies = [
+ "sushi-hir",
+ "sushi-ir",
+]
+
+[[package]]
+name = "sushi-lower"
+version = "0.1.0"
+dependencies = [
+ "sushi-hir",
+ "sushi-ir",
+ "sushi-syntax",
+ "sushi-types",
+]
+
+[[package]]
+name = "sushi-opt"
+version = "0.1.0"
+dependencies = [
+ "sushi-hir",
+ "sushi-ir",
+]
+
+[[package]]
+name = "sushi-ownership"
+version = "0.1.0"
+dependencies = [
+ "sushi-diagnostics",
+ "sushi-hir",
+ "sushi-source",
+ "sushi-syntax",
+ "sushi-types",
+]
+
+[[package]]
+name = "sushi-runtime"
+version = "0.1.0"
+
+[[package]]
 name = "sushi-source"
 version = "0.1.0"
 
@@ -19,4 +95,14 @@ version = "0.1.0"
 dependencies = [
  "sushi-diagnostics",
  "sushi-source",
+]
+
+[[package]]
+name = "sushi-types"
+version = "0.1.0"
+dependencies = [
+ "sushi-diagnostics",
+ "sushi-hir",
+ "sushi-source",
+ "sushi-syntax",
 ]

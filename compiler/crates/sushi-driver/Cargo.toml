@@ -1,0 +1,32 @@
+[package]
+name = "sushi-driver"
+description = "Sushi compiler pipeline driver and command-line interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "sushi_driver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sushi"
+path = "src/main.rs"
+
+[dependencies]
+sushi-source.workspace = true
+sushi-diagnostics.workspace = true
+sushi-syntax.workspace = true
+sushi-hir.workspace = true
+sushi-types.workspace = true
+sushi-ownership = { path = "../sushi-ownership" }
+sushi-ir = { path = "../sushi-ir" }
+sushi-lower = { path = "../sushi-lower" }
+sushi-llvm = { path = "../sushi-llvm" }
+sushi-runtime = { path = "../sushi-runtime" }
+sushi-opt = { path = "../sushi-opt" }
+
+[lints]
+workspace = true

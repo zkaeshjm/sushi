@@ -305,12 +305,21 @@ Checked variants are standard-library functions returning `option of T`.
     borrow if `inspect` without moving, `borrowed T`; Copy types in the non-moving
     case may be treated as copies for reads). Bindings are immutable in the case body.
   - `otherwise` matches anything and binds nothing.
-- Coverage: for a `choice`, all cases must be covered unless a binding/`otherwise`
-  catch-all appears. For `option`: `some` and `none`. For `result`: `success` and
-  `failure`. For `truth`: `true` and `false` (or catch-all). Integer/decimal/text
-  patterns always require a catch-all. A `box(p)` coverage depends on `p`.
-- Unreachable pattern cases (a case that can never match given earlier cases) are
-  compile-time errors. An `inspect` without `otherwise` must be exhaustive.
+- A case may have a guard: `case pattern guarded by condition block`. The
+  `condition` expression must have type `truth`. It is evaluated only after the
+  pattern matches, with the pattern bindings in scope as **read-only** bindings;
+  moving a non-Copy binding out of a guard (`consume(x)` where `x` is a guard-bound
+  pattern binding and `consume` takes ownership) is an `E0404` error. If the guard is
+  false, matching continues with the next case. A failed guard does not consume a
+  moving scrutinee or its payload bindings.
+- Coverage: unguarded cases contribute coverage; guarded cases do not (a guard may
+  fail even if the pattern matches). For a `choice`, all cases must be covered by
+  unguarded cases unless a binding/`otherwise` catch-all appears. For `option`:
+  `some` and `none`. For `result`: `success` and `failure`. For `truth`: `true` and
+  `false` (or catch-all). Integer/decimal/text patterns always require a catch-all.
+  A `box(p)` coverage depends on `p`.
+- Unreachable pattern cases (a case that can never match given earlier unguarded
+  cases) are compile-time errors. An `inspect` without `otherwise` must be exhaustive.
 - `inspect moving e` consumes `e` (move/copy); bindings own payloads. `inspect e`
   without `moving` evaluates `e`: if `e` is a place, it is borrowed for the duration of
   the inspect; if `e` is already a borrowed view, its borrow is reused; if `e` is a

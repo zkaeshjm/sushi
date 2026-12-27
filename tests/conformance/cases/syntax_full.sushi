@@ -1,0 +1,75 @@
+## Conformance sample covering the full syntax surface.
+use module geometry from "geometry.sushi" as geo
+constant LIMIT as whole number = 1 plus 2 multiplied by 3
+public external "abs" function c_abs with value as small whole number giving small whole number
+
+define structure Node of T
+    label is text
+    next is option of box of Node of T
+end
+
+define choice Shape
+    case circle with radius as decimal
+    case point
+end
+
+define contract Showable
+    define display giving text
+end
+
+implement Showable for Node of T
+    define display giving text
+        give back this.label
+    end
+end
+
+define main with value as option of whole number and items as changing list of text giving result of whole number or text
+    remember total as natural number = 1 shifted left by 2 bitwise and 3
+    remember values = [1, 2, 3]
+    remember table = ["apples" : 4, "pears" : 2]
+    set items[0] to "changed"
+    show "total " joined with convert total to text
+    when total is at least 0
+        show values[0]
+    otherwise when total is equal to 0
+        show 0
+    otherwise
+        show 0
+    end
+    repeat for each index from 0 to 10
+        when index is equal to 5
+            stop repeating
+        end
+    end
+    repeat for each changing item in items
+        set item to "updated"
+    end
+    repeat while total is greater than 0
+        set total to total minus 1
+    end
+    inspect moving value
+    case some(number)
+        show number
+    case Shape.circle(radius)
+        show radius
+    case Shape.point
+        show 0
+    otherwise
+        show 0
+    end
+    attempt parse("x") as parsed
+    otherwise problem
+        show problem
+    end
+    within scratch region
+        remember local = taking item as changing Node
+            set item.label to "x"
+        end
+        remember callback = taking giving produce(1, second = 2)
+        show address of this.child[0]
+        unsafe
+            store 1 into address of total as whole number
+        end
+    end
+    give back success(total)
+end

@@ -1,0 +1,15 @@
+[package]
+name = "sushi-llvm"
+description = "Textual LLVM IR emission for SIR"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+sushi-hir.workspace = true
+sushi-ir = { path = "../sushi-ir" }
+
+[lints]
+workspace = true

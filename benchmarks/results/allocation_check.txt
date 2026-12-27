@@ -1,0 +1,11 @@
+option: called symbols = sushi_show_whole; allocation-like calls = (none)
+result: called symbols = sushi_show_whole; allocation-like calls = (none)
+variant: called symbols = abort, sushi_show_whole, variant_main, variant_score; allocation-like calls = (none)
+pattern: called symbols = abort, pattern_class_of, pattern_main, sushi_show_whole; allocation-like calls = (none)
+errors: called symbols = errors_stage_two, sushi_show_whole; allocation-like calls = (none)
+destructors: called symbols = destructors_main, sushi_show_whole; allocation-like calls = (none)
+nested: called symbols = abort, nested_evaluate, nested_main, sushi_show_whole; allocation-like calls = (none)
+large_choice: called symbols = abort, large_choice_eval, large_choice_main, sushi_show_whole; allocation-like calls = (none)
+small_choice: called symbols = abort, small_choice_eval, sushi_show_whole; allocation-like calls = (none)
+box_alloc: called symbols = sushi_alloc_box, sushi_free_box, sushi_show_whole; allocation-like calls = sushi_alloc_box
+recursive: called symbols = abort, drop_Named___name___recursive_Tree___arguments______, recursive_make_tree, recursive_total, sushi_alloc_box, sushi_free_box, sushi_show_whole; allocation-like calls = sushi_alloc_box

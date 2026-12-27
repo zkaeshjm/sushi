@@ -1,0 +1,17 @@
+define structure Blob
+    a is whole number
+    b is whole number
+end
+
+define main giving nothing
+    remember total as whole number = 0
+    repeat for each i from 0 to 1999999
+        remember b as box of Blob = box(Blob(a = i, b = 3))
+        when i modulo 4 is equal to 0
+            remember v = unbox(b)
+            set total to total plus v.a
+        end
+        set total to total plus 1
+    end
+    show total
+end

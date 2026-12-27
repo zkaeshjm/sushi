@@ -141,7 +141,7 @@ fn lex_file_returns_none_for_unknown_file() {
 
 #[test]
 fn every_reserved_word_lexes_as_its_keyword() {
-    assert_eq!(Keyword::ALL.len(), 102);
+    assert_eq!(Keyword::ALL.len(), 103);
     for keyword in Keyword::ALL {
         let spelling = keyword.as_str();
         assert_eq!(Keyword::from_word(spelling), Some(keyword));
@@ -204,8 +204,8 @@ fn spec_reserved_word_list_matches_keyword_all() {
         .map(|keyword| keyword.as_str().to_owned())
         .collect();
     assert_eq!(words, keyword_words);
-    assert_eq!(words.len(), 102);
-    assert_eq!(words.len() - 1, 101, "101 words plus `Self`");
+    assert_eq!(words.len(), 103);
+    assert_eq!(words.len() - 1, 102, "102 words plus `Self`");
     assert!(words.contains("Self"));
     for pair in Keyword::ALL.windows(2) {
         assert!(

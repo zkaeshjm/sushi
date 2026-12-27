@@ -1,0 +1,5 @@
+define f giving nothing
+    inspect value
+    case
+    end
+end

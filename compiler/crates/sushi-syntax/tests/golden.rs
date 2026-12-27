@@ -34,8 +34,8 @@ fn golden_ast_snapshots_match() {
     let fixtures = golden_sources(&dir);
     assert_eq!(
         fixtures.len(),
-        2,
-        "expected the declarations and types golden fixtures"
+        3,
+        "expected the declarations, types and statements golden fixtures"
     );
 
     let update = std::env::var(UPDATE_ENV).is_ok_and(|value| value != "0" && !value.is_empty());

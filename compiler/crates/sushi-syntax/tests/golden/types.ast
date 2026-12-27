@@ -783,9 +783,9 @@ Module {
                                             ],
                                         },
                                     },
-                                    length: DeferredExpression {
+                                    length: Expression {
                                         id: NodeId(
-                                            60,
+                                            62,
                                         ),
                                         span: Span {
                                             file: FileId(
@@ -794,13 +794,60 @@ Module {
                                             start: 406,
                                             end: 417,
                                         },
+                                        kind: Binary {
+                                            operator: Add,
+                                            left: Expression {
+                                                id: NodeId(
+                                                    60,
+                                                ),
+                                                span: Span {
+                                                    file: FileId(
+                                                        0,
+                                                    ),
+                                                    start: 406,
+                                                    end: 410,
+                                                },
+                                                kind: Identifier(
+                                                    Identifier {
+                                                        id: NodeId(
+                                                            61,
+                                                        ),
+                                                        span: Span {
+                                                            file: FileId(
+                                                                0,
+                                                            ),
+                                                            start: 406,
+                                                            end: 410,
+                                                        },
+                                                        name: "SIZE",
+                                                    },
+                                                ),
+                                            },
+                                            right: Expression {
+                                                id: NodeId(
+                                                    63,
+                                                ),
+                                                span: Span {
+                                                    file: FileId(
+                                                        0,
+                                                    ),
+                                                    start: 416,
+                                                    end: 417,
+                                                },
+                                                kind: Literal(
+                                                    Integer(
+                                                        1,
+                                                    ),
+                                                ),
+                                            },
+                                        },
                                     },
                                 },
                             },
                         },
                         Parameter {
                             id: NodeId(
-                                61,
+                                64,
                             ),
                             span: Span {
                                 file: FileId(
@@ -811,7 +858,7 @@ Module {
                             },
                             name: Identifier {
                                 id: NodeId(
-                                    62,
+                                    65,
                                 ),
                                 span: Span {
                                     file: FileId(
@@ -824,7 +871,7 @@ Module {
                             },
                             ty: Type {
                                 id: NodeId(
-                                    63,
+                                    66,
                                 ),
                                 span: Span {
                                     file: FileId(
@@ -836,7 +883,7 @@ Module {
                                 kind: Boxed(
                                     Type {
                                         id: NodeId(
-                                            64,
+                                            67,
                                         ),
                                         span: Span {
                                             file: FileId(
@@ -849,7 +896,7 @@ Module {
                                             parameters: [
                                                 Type {
                                                     id: NodeId(
-                                                        65,
+                                                        68,
                                                     ),
                                                     span: Span {
                                                         file: FileId(
@@ -862,7 +909,7 @@ Module {
                                                 },
                                                 Type {
                                                     id: NodeId(
-                                                        66,
+                                                        69,
                                                     ),
                                                     span: Span {
                                                         file: FileId(
@@ -874,7 +921,7 @@ Module {
                                                     kind: Borrowed(
                                                         Type {
                                                             id: NodeId(
-                                                                67,
+                                                                70,
                                                             ),
                                                             span: Span {
                                                                 file: FileId(
@@ -890,7 +937,7 @@ Module {
                                             ],
                                             result: Type {
                                                 id: NodeId(
-                                                    68,
+                                                    71,
                                                 ),
                                                 span: Span {
                                                     file: FileId(
@@ -908,7 +955,7 @@ Module {
                         },
                         Parameter {
                             id: NodeId(
-                                69,
+                                72,
                             ),
                             span: Span {
                                 file: FileId(
@@ -919,7 +966,7 @@ Module {
                             },
                             name: Identifier {
                                 id: NodeId(
-                                    70,
+                                    73,
                                 ),
                                 span: Span {
                                     file: FileId(
@@ -932,7 +979,7 @@ Module {
                             },
                             ty: Type {
                                 id: NodeId(
-                                    71,
+                                    74,
                                 ),
                                 span: Span {
                                     file: FileId(
@@ -944,7 +991,7 @@ Module {
                                 kind: RawPointer(
                                     Type {
                                         id: NodeId(
-                                            72,
+                                            75,
                                         ),
                                         span: Span {
                                             file: FileId(
@@ -960,7 +1007,7 @@ Module {
                         },
                         Parameter {
                             id: NodeId(
-                                73,
+                                76,
                             ),
                             span: Span {
                                 file: FileId(
@@ -971,7 +1018,7 @@ Module {
                             },
                             name: Identifier {
                                 id: NodeId(
-                                    74,
+                                    77,
                                 ),
                                 span: Span {
                                     file: FileId(
@@ -984,7 +1031,7 @@ Module {
                             },
                             ty: Type {
                                 id: NodeId(
-                                    75,
+                                    78,
                                 ),
                                 span: Span {
                                     file: FileId(
@@ -998,7 +1045,7 @@ Module {
                         },
                         Parameter {
                             id: NodeId(
-                                76,
+                                79,
                             ),
                             span: Span {
                                 file: FileId(
@@ -1009,7 +1056,7 @@ Module {
                             },
                             name: Identifier {
                                 id: NodeId(
-                                    77,
+                                    80,
                                 ),
                                 span: Span {
                                     file: FileId(
@@ -1022,7 +1069,7 @@ Module {
                             },
                             ty: Type {
                                 id: NodeId(
-                                    78,
+                                    81,
                                 ),
                                 span: Span {
                                     file: FileId(
@@ -1034,7 +1081,7 @@ Module {
                                 kind: Named {
                                     name: QualifiedName {
                                         id: NodeId(
-                                            79,
+                                            82,
                                         ),
                                         span: Span {
                                             file: FileId(
@@ -1046,7 +1093,7 @@ Module {
                                         segments: [
                                             Identifier {
                                                 id: NodeId(
-                                                    80,
+                                                    83,
                                                 ),
                                                 span: Span {
                                                     file: FileId(
@@ -1059,7 +1106,7 @@ Module {
                                             },
                                             Identifier {
                                                 id: NodeId(
-                                                    81,
+                                                    84,
                                                 ),
                                                 span: Span {
                                                     file: FileId(
@@ -1079,7 +1126,7 @@ Module {
                     ],
                     result: Type {
                         id: NodeId(
-                            82,
+                            85,
                         ),
                         span: Span {
                             file: FileId(
@@ -1091,7 +1138,7 @@ Module {
                         kind: Result {
                             success: Type {
                                 id: NodeId(
-                                    83,
+                                    86,
                                 ),
                                 span: Span {
                                     file: FileId(
@@ -1103,7 +1150,7 @@ Module {
                                 kind: Array {
                                     element: Type {
                                         id: NodeId(
-                                            84,
+                                            87,
                                         ),
                                         span: Span {
                                             file: FileId(
@@ -1114,9 +1161,9 @@ Module {
                                         },
                                         kind: Byte,
                                     },
-                                    length: DeferredExpression {
+                                    length: Expression {
                                         id: NodeId(
-                                            85,
+                                            88,
                                         ),
                                         span: Span {
                                             file: FileId(
@@ -1125,12 +1172,17 @@ Module {
                                             start: 606,
                                             end: 608,
                                         },
+                                        kind: Literal(
+                                            Integer(
+                                                16,
+                                            ),
+                                        ),
                                     },
                                 },
                             },
                             failure: Type {
                                 id: NodeId(
-                                    86,
+                                    89,
                                 ),
                                 span: Span {
                                     file: FileId(
@@ -1145,7 +1197,7 @@ Module {
                     },
                     body: Block {
                         id: NodeId(
-                            87,
+                            90,
                         ),
                         span: Span {
                             file: FileId(
@@ -1154,13 +1206,114 @@ Module {
                             start: 624,
                             end: 653,
                         },
-                        content_span: Span {
-                            file: FileId(
-                                0,
-                            ),
-                            start: 624,
-                            end: 650,
-                        },
+                        statements: [
+                            Statement {
+                                id: NodeId(
+                                    91,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 624,
+                                    end: 649,
+                                },
+                                kind: GiveBack(
+                                    Some(
+                                        Expression {
+                                            id: NodeId(
+                                                92,
+                                            ),
+                                            span: Span {
+                                                file: FileId(
+                                                    0,
+                                                ),
+                                                start: 634,
+                                                end: 649,
+                                            },
+                                            kind: Success(
+                                                Expression {
+                                                    id: NodeId(
+                                                        93,
+                                                    ),
+                                                    span: Span {
+                                                        file: FileId(
+                                                            0,
+                                                        ),
+                                                        start: 642,
+                                                        end: 648,
+                                                    },
+                                                    kind: Collection(
+                                                        [
+                                                            CollectionEntry {
+                                                                id: NodeId(
+                                                                    94,
+                                                                ),
+                                                                span: Span {
+                                                                    file: FileId(
+                                                                        0,
+                                                                    ),
+                                                                    start: 643,
+                                                                    end: 644,
+                                                                },
+                                                                element: Expression {
+                                                                    id: NodeId(
+                                                                        95,
+                                                                    ),
+                                                                    span: Span {
+                                                                        file: FileId(
+                                                                            0,
+                                                                        ),
+                                                                        start: 643,
+                                                                        end: 644,
+                                                                    },
+                                                                    kind: Literal(
+                                                                        Integer(
+                                                                            1,
+                                                                        ),
+                                                                    ),
+                                                                },
+                                                                value: None,
+                                                            },
+                                                            CollectionEntry {
+                                                                id: NodeId(
+                                                                    96,
+                                                                ),
+                                                                span: Span {
+                                                                    file: FileId(
+                                                                        0,
+                                                                    ),
+                                                                    start: 646,
+                                                                    end: 647,
+                                                                },
+                                                                element: Expression {
+                                                                    id: NodeId(
+                                                                        97,
+                                                                    ),
+                                                                    span: Span {
+                                                                        file: FileId(
+                                                                            0,
+                                                                        ),
+                                                                        start: 646,
+                                                                        end: 647,
+                                                                    },
+                                                                    kind: Literal(
+                                                                        Integer(
+                                                                            2,
+                                                                        ),
+                                                                    ),
+                                                                },
+                                                                value: None,
+                                                            },
+                                                        ],
+                                                    ),
+                                                },
+                                            ),
+                                        },
+                                    ),
+                                ),
+                            },
+                        ],
                         end_span: Some(
                             Span {
                                 file: FileId(

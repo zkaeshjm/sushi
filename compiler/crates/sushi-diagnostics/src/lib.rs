@@ -46,13 +46,88 @@ pub mod codes {
     pub const UNEXPECTED_TOKEN: DiagnosticCode = DiagnosticCode::new("E0103");
     /// A block reached EOF or the next declaration without a closing `end`.
     pub const MISSING_END: DiagnosticCode = DiagnosticCode::new("E0104");
-    /// An expression was required where none could be captured.
+    /// An expression was required where none could be parsed.
     pub const EXPECTED_EXPRESSION: DiagnosticCode = DiagnosticCode::new("E0105");
-    /// Syntax nesting (types, patterns or statements) exceeded the parser's
-    /// nesting-depth limit.
+    /// Syntax nesting (types, expressions, patterns or statements) exceeded
+    /// the parser's nesting-depth limit.
     pub const NESTING_TOO_DEEP: DiagnosticCode = DiagnosticCode::new("E0106");
-    /// A pattern was required where none could be captured.
+    /// A pattern was required where none could be parsed.
     pub const EXPECTED_PATTERN: DiagnosticCode = DiagnosticCode::new("E0107");
+    /// A place expression was required where none could be parsed.
+    pub const EXPECTED_PLACE: DiagnosticCode = DiagnosticCode::new("E0108");
+
+    /// A referenced name was not found in scope.
+    pub const UNDEFINED_NAME: DiagnosticCode = DiagnosticCode::new("E0200");
+    /// A declaration or binding duplicated an existing name.
+    pub const DUPLICATE_DEFINITION: DiagnosticCode = DiagnosticCode::new("E0201");
+    /// A type name was not found or was used with the wrong arguments.
+    pub const UNKNOWN_TYPE: DiagnosticCode = DiagnosticCode::new("E0202");
+    /// A private declaration was accessed through an import.
+    pub const PRIVATE_ACCESS: DiagnosticCode = DiagnosticCode::new("E0203");
+    /// An imported module was not available.
+    pub const UNKNOWN_MODULE: DiagnosticCode = DiagnosticCode::new("E0204");
+    /// An import cycle was detected.
+    pub const CYCLIC_IMPORT: DiagnosticCode = DiagnosticCode::new("E0205");
+
+    /// Two types were required to be equal but were not.
+    pub const TYPE_MISMATCH: DiagnosticCode = DiagnosticCode::new("E0300");
+    /// A field or case was not found on a structure or choice.
+    pub const UNKNOWN_FIELD: DiagnosticCode = DiagnosticCode::new("E0301");
+    /// A choice case was not found or had the wrong payload shape.
+    pub const UNKNOWN_CASE: DiagnosticCode = DiagnosticCode::new("E0302");
+    /// A call supplied too few or too many arguments.
+    pub const WRONG_ARGUMENT_COUNT: DiagnosticCode = DiagnosticCode::new("E0303");
+    /// No method matched the receiver and method name.
+    pub const UNKNOWN_METHOD: DiagnosticCode = DiagnosticCode::new("E0304");
+    /// A generic type argument did not satisfy a contract bound.
+    pub const BOUND_NOT_SATISFIED: DiagnosticCode = DiagnosticCode::new("E0305");
+    /// A type variable could not be resolved.
+    pub const UNRESOLVED_TYPE_VARIABLE: DiagnosticCode = DiagnosticCode::new("E0306");
+    /// An inspect statement was not exhaustive.
+    pub const NON_EXHAUSTIVE_PATTERN: DiagnosticCode = DiagnosticCode::new("E0307");
+    /// An inspect case was unreachable.
+    pub const UNREACHABLE_PATTERN: DiagnosticCode = DiagnosticCode::new("E0308");
+    /// An operator was not defined for the operand types.
+    pub const INVALID_OPERATOR: DiagnosticCode = DiagnosticCode::new("E0309");
+    /// A convert expression used an unsupported conversion.
+    pub const INVALID_CONVERSION: DiagnosticCode = DiagnosticCode::new("E0310");
+    /// A condition expression did not have type truth.
+    pub const INVALID_CONDITION: DiagnosticCode = DiagnosticCode::new("E0311");
+    /// A function path did not return a value on all paths.
+    pub const MISSING_RETURN: DiagnosticCode = DiagnosticCode::new("E0312");
+    /// A called expression did not have a callable type.
+    pub const NOT_CALLABLE: DiagnosticCode = DiagnosticCode::new("E0313");
+    /// Named/positional argument usage was invalid.
+    pub const INVALID_ARGUMENT: DiagnosticCode = DiagnosticCode::new("E0314");
+    /// A recursive type was ill-formed.
+    pub const INVALID_RECURSIVE_TYPE: DiagnosticCode = DiagnosticCode::new("E0315");
+    /// A value flowed into an owning context while borrowed or behind a view.
+    pub const INVALID_MOVE: DiagnosticCode = DiagnosticCode::new("E0316");
+    /// An expression in a constant/array-length position was not constant or valid.
+    pub const INVALID_CONSTANT: DiagnosticCode = DiagnosticCode::new("E0317");
+
+    /// A place was used after its value was moved.
+    pub const USE_AFTER_MOVE: DiagnosticCode = DiagnosticCode::new("E0400");
+    /// A place was read before initialization.
+    pub const USE_OF_UNINITIALIZED: DiagnosticCode = DiagnosticCode::new("E0401");
+    /// A write targeted an immutable place or view.
+    pub const MUTATE_IMMUTABLE: DiagnosticCode = DiagnosticCode::new("E0402");
+    /// A borrow conflicted with another live borrow or use.
+    pub const BORROW_CONFLICT: DiagnosticCode = DiagnosticCode::new("E0403");
+    /// A value was moved out of borrowed storage.
+    pub const MOVE_OUT_OF_BORROW: DiagnosticCode = DiagnosticCode::new("E0404");
+    /// A borrowed view escaped an invalid position.
+    pub const INVALID_BORROW_ESCAPE: DiagnosticCode = DiagnosticCode::new("E0405");
+    /// A value was transferred across a thread/channel boundary while not Sendable.
+    pub const NOT_SENDABLE: DiagnosticCode = DiagnosticCode::new("E0406");
+    /// A scratch-region value escaped its region.
+    pub const REGION_ESCAPE: DiagnosticCode = DiagnosticCode::new("E0407");
+    /// A loop control statement appeared outside a loop.
+    pub const LOOP_CONTROL_OUTSIDE_LOOP: DiagnosticCode = DiagnosticCode::new("E0408");
+    /// A binding was left uninitialized on some path.
+    pub const UNINITIALIZED_BINDING: DiagnosticCode = DiagnosticCode::new("E0409");
+    /// A place was used after its value was destroyed by a drop.
+    pub const USE_AFTER_DESTRUCTION: DiagnosticCode = DiagnosticCode::new("E0410");
 }
 
 /// A stable diagnostic code such as `E0308`.

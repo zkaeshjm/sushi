@@ -1,0 +1,10 @@
+define first giving nothing
+    remember = 1
+    show (1 plus)
+end
+define second giving
+end
+constant THIRD =
+define after giving nothing
+    show 1
+end

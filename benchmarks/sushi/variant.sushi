@@ -1,0 +1,30 @@
+define choice Datum
+    case empty
+    case single with value as whole number
+    case pair with first as whole number and second as whole number
+end
+
+define score with item as Datum giving whole number
+    inspect moving item
+    case Datum.empty
+        give back 3
+    case Datum.single(value)
+        give back value plus 5
+    case Datum.pair(first, second)
+        give back first plus second
+    end
+end
+
+define main giving nothing
+    remember total as whole number = 0
+    repeat for each i from 0 to 7999999
+        remember item as Datum = Datum.empty
+        when i modulo 3 is equal to 1
+            set item to Datum.single(i)
+        otherwise when i modulo 3 is equal to 2
+            set item to Datum.pair(i, 1)
+        end
+        set total to total plus score(item)
+    end
+    show total
+end

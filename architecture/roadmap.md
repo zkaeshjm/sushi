@@ -1,9 +1,12 @@
 # Development roadmap
 
-**Status:** Phase 2 in progress. Phase 1 documents are complete but several review-gate
-items remain open; milestones 2.0, 2.1 and 2.2 are complete. Each phase has explicit
-exit criteria; no phase starts in earnest before the previous one produces a
-buildable, testable repository state.
+**Status:** Phase 2 complete; Phase 1 review gate open; Phase 3 core, Phase 4 native
+core, the algebraic-types milestone, the shared-payload-layout + box/recursive
+milestone and the target-aware-layout + path-sensitive-box-verifier milestone are
+implemented (196 workspace tests; reproducible benchmarks recorded under
+`benchmarks/`). Phases 4.5–4.6 and 5–8 remain future work; each phase has explicit
+exit criteria and no phase starts before the previous one produces a buildable,
+testable state.
 
 ## Phase 1 — Research, architecture, specification (documents complete; review gate open)
 
@@ -15,15 +18,16 @@ risk register, 12 ADRs, normative specification chapters.
 
 - [x] Deliverables written and internally cross-referenced.
 - [ ] Human/technical review of the specification (open items in `architecture/risks.md`).
-- [ ] EBNF validated against all 35 examples (declaration/type parsing covers all 36
-      example files in milestone 2.2; full-body and expression validation is tracked
-      as milestone 2.4).
+- [ ] EBNF validated against all 35 examples (the full syntax parser covers
+      declarations, types, statements, expressions, places and patterns in all 36
+      example files through milestone 2.4; formal rule-by-rule conformance manifests
+      remain milestone 2.5 and human review remains open).
 - [ ] No unresolved contradictions between spec chapters (review checklist).
 - [x] Rust/Cargo toolchain available for Phase 2 (Rust 1.101.0 pinned in
       `rust-toolchain.toml`). LLVM 18+ is still not installed and is required from
       Phase 4 (risk R-01).
 
-## Phase 2 — Frontend (current)
+## Phase 2 — Frontend (complete)
 
 Small, independently testable milestones:
 
@@ -52,40 +56,107 @@ Small, independently testable milestones:
    types with zero diagnostics; clippy and rustfmt checks are clean. A spec ambiguity
    around `following` in generic contracts is pinned by a regression test and
    recorded in R-11.
-4. [ ] **2.3 Parser for statements.** All control flow, attempt, inspect, regions, unsafe.
-   Exit: round-trip tests with a debug printer.
-5. [ ] **2.4 Expression parser + patterns.** Precedence/associativity, closures, calls,
-   paths, struct/choice construction syntactically, full pattern grammar. Exit: all 35
-   examples parse with zero syntax errors; negative syntax suite passes.
-6. [ ] **2.5 Parser recovery + conformance harness.** Multiple diagnostics per file;
-   conformance manifest runner. Exit: exit gate for Phase 2.
+4. [x] **2.3 Parser for statements.** All control flow, `attempt`, `inspect`, regions and
+   `unsafe` parse into structured statement/block AST; expressions and patterns are
+   deferred spans until milestone 2.4. Exit met: `debug_print(module, source)` emits
+   canonical parseable Sushi and round-trip tests pass for all 36 example files, all
+   17 statement forms, empty modules, escapes, deferred comments and canonical
+   whitespace. `cargo test --workspace` passes 105 integration tests (11 source, 13
+   diagnostics, 33 lexer, 4 lexer fuzz-smoke, 33 parser, 1 golden AST suite with three
+   exact snapshots, 4 parser fuzz-smoke, 6 round-trip); all 36 example files parse
+   declarations/types/statements with zero diagnostics; clippy and rustfmt checks are
+   clean. Diagnostics add `E0107` expected pattern; statement nesting and pattern
+   scanning are bounded at 64 levels. Known grammar boundaries (contextual `as`;
+   expression statements absorbing a following `(`/`[`/operator starter without
+   newlines) are recorded in R-11.
+5. [x] **2.4 Expression parser + patterns.** Precedence/associativity, closures, calls,
+   paths, struct/choice construction syntactically, full pattern grammar. Exit met:
+   expression, place and pattern AST nodes replace the milestone 2.3 deferred spans;
+   precedence climbing implements the grammar's precedence/associativity and
+   non-associative comparisons; all expression and pattern forms parse; `E0108`
+   expected place was added; expression and pattern nesting are bounded at 64 levels
+   with `E0106` and local over-deep recovery; `Missing` placeholders appear only with
+   diagnostics (fuzz-smoke enforced). `debug_print` prints expressions, places and
+   patterns canonically from the AST (no raw slices; comments dropped). `cargo test
+   --workspace` passes 117 integration tests (11 source, 13 diagnostics, 33 lexer, 4
+   lexer fuzz-smoke, 44 parser, 1 golden AST suite with three exact snapshots, 4
+   parser fuzz-smoke, 7 round-trip); all 36 example files parse the full implemented
+   grammar with zero diagnostics and round-trip; clippy and rustfmt checks are clean.
+   Known grammar boundaries (`foo(x)` pattern splitting, parameterless `taking` block
+   closure ambiguity, contextual `as`, expression-statement absorption) are recorded
+   in R-11.
+6. [x] **2.5 Parser recovery + conformance harness.** Multiple diagnostics per file;
+   conformance manifest runner. Exit met: `tests/conformance/manifest.tsv` and the
+   `sushi-syntax` conformance runner cover a full-syntax positive case, every lexical
+   and parser diagnostic code (`E0001`–`E0007`, `E0100`–`E0108`), and a multi-error
+   file with recovery to later declarations. A parser regression test asserts all
+   four errors from one file and verifies the recovered AST. `cargo test --workspace`
+   passes 119 integration tests; clippy and rustfmt checks are clean. Phase 2 exit
+   gate met.
 
-## Phase 3 — Semantic engine
+## Phase 3 — Semantic engine (core implemented)
 
-1. **3.0 HIR + name resolution.** Modules, imports, visibility, scopes, symbol table.
-2. **3.1 Type representation + primitive checking.** Expressions, statements, numeric
-   literal typing, no conversions.
-3. **3.2 Generics, structures, choices, contracts, impls, method resolution.** First-
-   order unification; bound checking; monomorphization plan.
-4. **3.3 Pattern checking + exhaustiveness.** Usefulness algorithm.
-5. **3.4 Control-flow analysis + definite initialization/return checking.**
-6. **3.5 Ownership analysis.** Moves, copies, partial moves, drop schedules, Cleanup,
-   moving loops, closure captures.
-7. **3.6 Borrow checker.** NLL-style regions, changing exclusivity, returned borrows,
-   elision rules; negative suite for UAF/double-free/dangling/aliasing.
-8. **3.7 Region-escape and Sendable/Shareable checks.**
-   Exit: all semantic tests including conformance negative suite pass; typed HIR dump.
+- [x] **3.0 HIR + module interfaces/name resolution.** `sushi-hir` collects module
+  interfaces, resolves types/imports/visibility, checks duplicates and implementation
+  method conformance; all 35 examples resolve.
+- [x] **3.1 Type representation + primitive checking.** `sushi-types` checks literals,
+  operators, conversions, Displayable, conditions and expressions with typed side
+  tables.
+- [x] **3.2 Generics, structures, choices, contracts, impls, method resolution.**
+  First-order unification, occurs check, bounds, constructors/named args, built-in and
+  user methods and operator overloading.
+- [x] **3.3 Pattern checking + exhaustiveness.** Choice/option/result/truth/bool
+  coverage and duplicate/unreachable cases.
+- [x] **3.4 Control flow + definite initialization/return checking.** Flow-sensitive
+  attempt/pattern lifetimes, missing-return diagnosis and loop-control checks.
+- [x] **3.5 Ownership analysis.** Moves, copies, partial fields, move in/out of loops,
+  closure capture moves and use-after-move diagnostics.
+- [x] **3.6 Borrow checker (core).** Exclusive/immutable borrow conflict tracking,
+  changing/borrowed views, auto-borrow call arguments, loop and pattern borrows.
+  Known limit: statement/expression-scoped rather than full CFG NLL for returned
+  borrows.
+- [x] **3.7 Region-escape and Sendable/Shareable checks (core).** Scratch-region
+  escape diagnostics and thread/channel boundary Sendable checks; conservative
+  heuristics documented in the changelog.
+- 15 new integration tests (134 total); all 35 examples pass type + ownership checks.
+  Further borrow/region conformance refinement remains before a full Phase 3 exit
+  claim, alongside the Phase 4+ pipeline.
 
-## Phase 4 — Native compiler (first executable)
+## Phase 4 — Native compiler (first executable; SIR core started)
 
-1. **4.0 SIR definition + builder + verifier** for a core subset (integers, functions,
-   calls, branches, returns, text printing via runtime).
+1. [x] **4.0 SIR definition + builder + verifier (core).** `sushi-ir` defines typed
+   SSA functions/blocks/values, constants/operators/calls/drops/branches/returns,
+   stack slots/conversions and verifies structural/type invariants.
+2. [x] **4.1–4.2 Core lowering + LLVM backend + runtime + driver (subset).**
+   `sushi-lower`, `sushi-llvm`, `sushi-runtime` and `sushi-driver` compile and execute
+   10 examples natively through LLVM 18 (`llc` + `cc`): hello-world, variables,
+   arithmetic, constants, conditions, loops, functions, structures,
+   operator-overloading and destructors. 3 native integration tests
+   assert exact output. `sushi-opt` adds constant folding and dead-code elimination
+   with verification before and after (3 tests). Workspace total 162 tests (ownership engine v1 added: CFG data-flow, borrow checker, drop flags, SIR ownership verifier and 18 new tests).
+   Structures, methods/operator dispatch and cleanup dropping are implemented;
+   choices/collections, boxes, full ownership lowering and generics/contracts/closures
+   (4.3–4.5) remain.
 2. **4.1 Lowering for primitives, arithmetic, control flow, functions, calls, locals.**
 3. **4.2 LLVM backend for SIR core; linker driver; runtime stub (`trap`, `show`).**
    Exit: `hello-world.sushi` compiles and runs natively with `-O0`.
 4. **4.3 Aggregates, choices, pattern matching, globals/constants, option/result.**
+   Core structures/methods/operators/cleanup, choices, option/result, nested
+   patterns/exhaustiveness/reachability/`guarded by`, `attempt`, `option_or`/
+   `result_or`, ownership-aware cleanup, shared-payload tagged layout (with
+   zero-sized `nothing` payloads) and generated drop glue are implemented and
+   tested (see `architecture/algebraic-types.md`). Collections/closures/imports
+   remain.
 5. **4.4 Ownership lowering: drops, Cleanup, moves, drop flags; bounds/div checks.**
+   CFG ownership/borrow analysis and SIR ownership verifier implemented for the
+   native subset, including algebraic payload cleanup, guards, `attempt` and early
+   exits; runtime drop flags guard conditional/partial destruction.
 6. **4.5 Generics monomorphization, contracts (static dispatch), closures.**
+   Boxes (`box`/`unbox`, unique heap ownership, auto-deref borrows, recursive
+   destruction) and recursive choice types are implemented natively; allocation
+   failure aborts with an explicit runtime message after `sushi_alloc_box` fails.
+   Lists/maps, closures, full monomorphization and a pointer-based algebraic
+   representation (to recover shared-layout performance) remain here.
 7. **4.6 Basic optimization passes: constant folding, DCE, inlining, escape analysis
    metadata; LLVM O2; debug line tables.**
    Exit: representative examples run correctly in debug and release; sanitizer tests
@@ -127,6 +198,12 @@ documentation generator (`##` doc comments), REPL deferred (not needed for nativ
 goal). Exit: external users can create, build, test and publish a package.
 
 ## Phase 8 — Production readiness
+
+*Benchmark subset started:* algebraic-type microbenchmarks comparing Sushi and Rust
+exist under `benchmarks/` with a reproducible runner, environment record, raw timings,
+allocation-call checks and generated IR/assembly samples. They show mixed results and
+do not claim zero-cost behavior. Full C/C++/Go cross-language suite and hardening
+remain future work.
 
 Security review of runtime/FFI/unsafe; large fuzz campaigns; cross-platform CI;
 performance benchmark suite vs Rust/C/C++/Go with reproducible scripts and environment

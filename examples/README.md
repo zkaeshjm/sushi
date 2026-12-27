@@ -1,10 +1,14 @@
 # Sushi example programs
 
 **Status: Phase 1 hand-checked examples — not compiler-validated.** No Sushi
-compiler exists yet, so none of these programs has been compiled or executed.
-They are written against `specification/` and are intended to become the first
-syntax and semantic conformance corpus in Phase 2. If an example and a
-specification chapter disagree, treat it as a bug in one of the two.
+compiler backend exists yet, so none of these programs has been compiled or
+executed. They are written against `specification/` and are intended to become the
+first syntax and semantic conformance corpus in Phase 2. As of milestone 2.5 all 36
+source files lex and parse the full implemented grammar — declarations, types,
+statements, expressions, places and patterns — with zero diagnostics and round-trip
+through the debug printer. They have not been type-checked, borrow-checked or
+executed. If an example and a specification chapter disagree, treat it as a bug in
+one of the two.
 
 There are **35 complete programs**, one per directory. Each program's entry point
 is `main.sushi`; `modules/` has a second file, `geometry.sushi`, imported by
@@ -54,7 +58,9 @@ is `main.sushi`; `modules/` has a second file, `geometry.sushi`, imported by
 
 - **Not yet verified.** "Hand-checked" means reviewed against the normative
   grammar and chapters; it does not mean type-checked, borrow-checked, compiled or
-  run. See risk R-20 in `architecture/risks.md`.
+  run. Lexing, full syntax parsing (declarations, types, statements, expressions,
+  places and patterns) and debug-printer round-trips pass, but all semantic checks
+  are still pending. See risk R-20 in `architecture/risks.md`.
 - **Side effects.** Most examples only print. `filesystem/` creates and removes
   `sushi_filesystem_example.txt` in the program's working directory; `networking/`
   binds and connects to `127.0.0.1`; `ffi/` expects the C standard library symbol

@@ -1,0 +1,30 @@
+define choice Small
+    case s0 with x as whole number
+    case s1 with x as whole number
+    case s2 with x as whole number
+end
+
+define eval with item as Small giving whole number
+    inspect moving item
+    case Small.s0(x)
+        give back x
+    case Small.s1(x)
+        give back x plus 1
+    case Small.s2(x)
+        give back x plus 2
+    end
+end
+
+define main giving nothing
+    remember total as whole number = 0
+    repeat for each i from 0 to 9999999
+        remember item as Small = Small.s0(i)
+        when i modulo 3 is equal to 1
+            set item to Small.s1(i)
+        otherwise when i modulo 3 is equal to 2
+            set item to Small.s2(i)
+        end
+        set total to total plus eval(item)
+    end
+    show total
+end

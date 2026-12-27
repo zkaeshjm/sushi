@@ -1,0 +1,55 @@
+define choice Wide
+    case v0 with a as whole number and b as whole number
+    case v1 with a as whole number and b as whole number and c as whole number
+    case v2 with a as whole number and b as whole number and c as whole number and d as whole number
+    case v3 with a as whole number and b as whole number
+    case v4 with a as whole number and b as whole number and c as whole number
+    case v5 with a as whole number
+    case v6 with a as whole number and b as whole number
+    case v7 with a as whole number and b as whole number and c as whole number and d as whole number and e as whole number
+end
+
+define eval with item as Wide giving whole number
+    inspect moving item
+    case Wide.v0(a, b)
+        give back a plus b
+    case Wide.v1(a, b, c)
+        give back a plus b plus c
+    case Wide.v2(a, b, c, d)
+        give back a plus b plus c plus d
+    case Wide.v3(a, b)
+        give back a plus b plus 1
+    case Wide.v4(a, b, c)
+        give back a plus b plus c plus 2
+    case Wide.v5(a)
+        give back a plus 3
+    case Wide.v6(a, b)
+        give back a plus b plus 4
+    case Wide.v7(a, b, c, d, e)
+        give back a plus b plus c plus d plus e
+    end
+end
+
+define main giving nothing
+    remember total as whole number = 0
+    repeat for each i from 0 to 2999999
+        remember item as Wide = Wide.v0(i, 1)
+        when i modulo 8 is equal to 1
+            set item to Wide.v1(i, 2, 3)
+        otherwise when i modulo 8 is equal to 2
+            set item to Wide.v2(i, 4, 5, 6)
+        otherwise when i modulo 8 is equal to 3
+            set item to Wide.v3(i, 7)
+        otherwise when i modulo 8 is equal to 4
+            set item to Wide.v4(i, 8, 9)
+        otherwise when i modulo 8 is equal to 5
+            set item to Wide.v5(i)
+        otherwise when i modulo 8 is equal to 6
+            set item to Wide.v6(i, 10)
+        otherwise when i modulo 8 is equal to 7
+            set item to Wide.v7(i, 11, 12, 13, 14)
+        end
+        set total to total plus eval(item)
+    end
+    show total
+end

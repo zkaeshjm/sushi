@@ -100,7 +100,7 @@ unicode_escape  = "\\u{" , hex_digit , [ hex_digit ] , [ hex_digit ] ,
 ## 5. Reserved words
 
 The following words are reserved and cannot be identifiers. They are grouped here for
-readability; the list is exhaustive for v0.1 (101 words plus `Self`).
+readability; the list is exhaustive for v0.1 (102 words plus `Self`).
 
 - **Declarations and modules:** `choice`, `constant`, `contract`, `define`,
   `external`, `for`, `function`, `implement`, `module`, `private`, `public`,
@@ -111,7 +111,7 @@ readability; the list is exhaustive for v0.1 (101 words plus `Self`).
 - **Parameters and receivers:** `and`, `as`, `following`, `from`, `giving`, `of`,
   `this`, `with`.
 - **Statements and control flow:** `attempt`, `back`, `case`, `continue`, `each`,
-  `end`, `give`, `in`, `inspect`, `moving`, `otherwise`, `region`, `remember`,
+  `end`, `give`, `guarded`, `in`, `inspect`, `moving`, `otherwise`, `region`, `remember`,
   `repeat`, `repeating`, `scratch`, `set`, `show`, `stop`, `taking`, `to`, `unsafe`,
   `when`, `while`, `within`.
 - **Literals:** `none`, `false`, `some`, `success`, `failure`, `true`.

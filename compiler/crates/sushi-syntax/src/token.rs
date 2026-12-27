@@ -85,6 +85,8 @@ pub enum Keyword {
     Giving,
     /// `greater`
     Greater,
+    /// `guarded`
+    Guarded,
     /// `implement`
     Implement,
     /// `in`
@@ -221,7 +223,7 @@ impl Keyword {
     /// All reserved words, including `Self`, in alphabetical order.
     ///
     /// `number` is deliberately absent: it is contextual, not reserved.
-    pub const ALL: [Self; 102] = [
+    pub const ALL: [Self; 103] = [
         Self::SelfType,
         Self::Address,
         Self::And,
@@ -259,6 +261,7 @@ impl Keyword {
         Self::Give,
         Self::Giving,
         Self::Greater,
+        Self::Guarded,
         Self::Implement,
         Self::In,
         Self::Inspect,
@@ -367,6 +370,7 @@ impl Keyword {
             "give" => Self::Give,
             "giving" => Self::Giving,
             "greater" => Self::Greater,
+            "guarded" => Self::Guarded,
             "implement" => Self::Implement,
             "in" => Self::In,
             "inspect" => Self::Inspect,
@@ -477,6 +481,7 @@ impl Keyword {
             Self::Give => "give",
             Self::Giving => "giving",
             Self::Greater => "greater",
+            Self::Guarded => "guarded",
             Self::Implement => "implement",
             Self::In => "in",
             Self::Inspect => "inspect",

@@ -1,0 +1,14 @@
+benchmark	sushi_min_ms	sushi_median_ms	rust_min_ms	rust_median_ms	rust_over_sushi	sushi_maxrss_kb	rust_maxrss_kb
+option	121.829	123.426	14.879	15.699	0.12	11992	11988
+result	45.602	46.176	20.947	22.121	0.46	12024	11992
+variant	153.448	158.614	35.844	36.327	0.23	11992	11984
+pattern	102.258	102.533	12.635	13.014	0.12	11932	11992
+errors	88.690	89.872	31.729	32.398	0.36	12156	12024
+destructors	15.694	16.740	11.168	11.290	0.71	12020	11988
+nested	290.146	297.386	6.280	7.060	0.02	11988	11992
+large_choice	125.015	180.630	17.087	18.797	0.14	11992	12024
+small_choice	91.338	146.290	43.757	44.620	0.48	11872	12156
+box_alloc	77.570	104.226	11.699	13.479	0.15	11968	11968
+recursive	3346.020	3704.176	1513.852	1557.177	0.45	11860	12020
+
+Times are wall-clock milliseconds for one complete process execution (min and median of 5 runs after one warm-up).

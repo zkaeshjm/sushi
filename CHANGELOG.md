@@ -4,7 +4,362 @@ All notable changes to the Sushi language project are recorded here. The project
 follows a milestone-based pre-1.0 process; the language version is `0.1-draft` until the
 Phase 1 specification is ratified.
 
+## [Unreleased] — Target-aware data layout and path-sensitive box verification
+
+### Added — milestone 13
+
+- **Canonical `DataLayout`.** `sushi_ir::DataLayout` is now the single source of
+  type sizes, alignments, struct field offsets, shared-payload enum storage and
+  zero-sized types (x86-64 SysV). `sushi-llvm` size/enum helpers are thin wrappers
+  over it; unit tests pin primitive/struct/enum/zero-size layouts. The emitted LLVM
+  module pins the target `datalayout`/`triple`, and the driver rejects unsupported
+  targets (`SUSHI_TARGET`) instead of silently using x86-64 rules.
+- **Path-sensitive box liveness.** The old sequential freed-value check is replaced
+  by a forward CFG data-flow fixpoint in `sushi_ir::box_liveness`. It tracks
+  per-origin states (Uninit/Live/Freed/Moved/MaybeFreed), transfer functions for
+  AllocBox/FreeBox/MoveOut/Load/Call/Store/Return/VariantField/Copy, pointer
+  provenance through copies, and conservative joins over branches and loops that
+  converge without an iteration limit. Diagnostics identify the invalid operation,
+  the originating allocation, and definite vs potentially-invalid lifetimes.
+- **Verifier tests.** New SIR tests cover free-on-both-branches followed by use,
+  free-on-one-branch followed by use (potentially invalid), loops that reach a free
+  again, copy aliases used after the original is freed, nested boxes, and early
+  returns after allocation. An optimizer regression test confirms `AllocBox`/
+  `FreeBox` survive DCE with valid before/after verification.
+- **Docs.** `architecture/algebraic-types.md` and `architecture/ownership-analysis.md`
+  document the canonical layout, the box-liveness lattice/transfer functions, the
+  provenance model and remaining conservative limitations; spec, roadmap, READMEs
+  and this changelog updated. Workspace suite is **196 tests**; fmt/clippy clean.
+
+## [Unreleased] — Shared-payload layout, boxes and recursive choices
+
+### Added — milestones 11–12
+
+- **Shared-payload algebraic layout.** Algebraic values lower to
+  `{ i64, [N x i8] }` (or `{ i32, [N x i8] }` when no payload needs >4-byte
+  alignment, and `{ i64 }`/`{ i32 }` when every variant is zero-sized). The
+  discriminant is `i32`, widened to `i64` to keep shared storage 8-byte aligned;
+  payload storage is the maximum over variants of the (padded) payload size;
+  `nothing` payload fields are zero-sized and omitted from payload structs, field
+  lists and extraction indices. Construction/extraction use entry-block scratch
+  slots (hoisted allocas), so loop stack stays constant.
+- **Zero-sized values.** `option of nothing`, `result of nothing or E`/`result of
+  T or nothing`, empty choice variants and `nothing` returns are native. `MakeVariant`
+  skips `nothing` fields; pattern bindings and attempt bindings of `nothing` type are
+  zero-sized placeholders; `give back nothing` lowers to a void return.
+- **Boxes.** `box(e)`/`unbox(b)` with unique heap ownership, moving boxes, `unbox`
+  transfer, auto-deref box→`borrowed T` call arguments, nested boxes, boxes of
+  structures/choices, exactly-once recursive destruction, and early-return/error
+  propagation cleanup. SIR adds `AllocBox`/`FreeBox`; the verifier rejects
+  double-frees, loads/calls through freed boxes, `FreeBox` of non-boxes and boxes of
+  views. Allocation uses `sushi_alloc_box` (aligned, header-tagged layout) and
+  `sushi_free_box`; allocation failure prints
+  `runtime error: allocation failure (out of memory)` and aborts — it never returns
+  null and never fabricates success.
+- **Recursive choice types.** Recursion through `box of T` is accepted and native;
+  direct value recursion is rejected with `E0315`. Recursive types are destroyed by
+  generated drop-glue functions (finite code generation; runtime destruction depth =
+  value depth), and recursive borrowing (`total(low)` through a box) auto-derefs.
+- **Native tests and verifier tests.** `boxes_native.rs` (6 tests: box ownership,
+  recursive tree destruction/borrow, early-return/error cleanup, zero-sized
+  payloads, shared-layout IR, invalid recursive layout rejection) and 4 SIR
+  box-verifier tests bring the workspace suite to **185 tests**; fmt/clippy/workspace
+  green.
+- **Benchmarks.** 4 new benchmarks (`large_choice`, `small_choice`, `box_alloc`,
+  `recursive`) plus the previous 7, with RSS measurement, allocation-call checks and
+  generated IR/assembly. Shared layout reduces footprint (inline, no per-variant sum)
+  but measurably slows tight construction/match loops (~2–7× vs the previous layout
+  on this host); results and the regression are recorded in `benchmarks/README.md`
+  with no zero-cost claim.
+- **Docs.** `architecture/algebraic-types.md` documents the shared-payload layout,
+  alignment, zero-size rules, drop glue, box/allocation contract and verifier rules;
+  `architecture/ownership-analysis.md` adds box ownership; benchmark/spec/roadmap/
+  risk docs updated.
+
+## [Unreleased] — Algebraic types, pattern matching and error handling
+
+### Added — algebraic-types milestone (Phases 1–10)
+
+- **Types and construction:** user-defined `choice` types (multiple variants, payloads,
+  zero-field cases, nesting, generic type-argument substitution), built-in
+  `option of T` (`some`/`none`) and `result of T or E` (`success`/`failure`), and
+  prelude `option_or`/`result_or` with ownership-correct fallback destruction. No null
+  sentinel and no heap/GC representation for ordinary algebraic values.
+- **Pattern matching:** nested `some`/`none`/`success`/`failure`/choice/literal
+  patterns, binding patterns, wildcard/catch-all `otherwise`, usefulness-based
+  exhaustiveness (`E0307`) and unreachable diagnostics (`E0308`), including recursive
+  choice termination. Adds read-only `guarded by` case guards with fallthrough and
+  correct moving-scrutinee preservation; `guarded` is reserved and spec/lexer keyword
+  sync, parser tests, golden AST snapshots and round-trip printer were updated.
+- **Error propagation:** `attempt` lowered to explicit tag branches/payload extraction,
+  owned failure handlers, success binding ownership/definite-initialization flow
+  (`E0401`), early `give back failure(...)` cleanup, and explicit-only error
+  conversion.
+- **Ownership and destruction:** ownership-aware pattern bindings (borrowed views in
+  non-moving inspect, owned bindings in moving inspect), hidden owning temporary for
+  moving/temporary inspect so `otherwise` and early exits clean active payloads,
+  delayed drop-flag activation for failed guards, dynamic active-variant destruction
+  for nested choices/options/results/structs, exactly-once cleanup on early returns,
+  and CFG scope-borrow tracking so early returns end inspect borrows before dropping
+  the borrowed source.
+- **SIR and verifier:** `Module.enums`/`EnumLayout`, `variants_for_type`,
+  `MakeVariant`, `VariantTag`, `VariantField` with structural tag/index/type/count
+  verifier rules; driver verifies SIR before and after optimization; DCE preserves
+  variant instructions.
+- **LLVM lowering:** tagged literal structs `{ i32, {payload0}, {payload1}, ... }`,
+  payload structs/`{}` for empty variants, natural LLVM alignment, `insertvalue`/
+  `extractvalue` construction/discrimination/extraction, no allocator calls for
+  ordinary Option/Result/choice operations. Hoisted all local `alloca` slots to the
+  function entry block, fixing stack growth/segfaults for locals declared inside
+  long-running loops (found by benchmarks and covered by a native regression test).
+- **Tests and docs:** `architecture/algebraic-types.md` formal semantics/layout/guard/
+  ownership/SIR rules; updated ownership/spec docs; 8 new algebraic native/diagnostic
+  driver tests (exact stdout + E0302/E0303/E0307/E0308/E0311/E0400/E0404 coverage), 4
+  SIR variant-verifier tests and 1 guarded-exhaustiveness type test bring the
+  workspace suite to **175 tests**; `cargo fmt --check`, clippy `-D warnings` and all
+  workspace tests pass. All 36 example files still pass syntax/type/ownership checks.
+- **Benchmarks:** reproducible Sushi-vs-Rust suite under `benchmarks/` (option, result,
+  variant, pattern, errors, destructors, nested) with `run_benchmarks.py`, environment
+  record, raw timings, allocation-call checks and generated IR/assembly. Exact outputs
+  match Rust; optimized IR has no allocation-like calls; measured performance is mixed
+  (Sushi slower on option/pattern/nested, comparable on variant/errors/destructors), so
+  no zero-cost claim is made.
+- **Known limits:** native lowering still reports clear errors for `nothing` payload
+  values, `box`/`unbox` patterns and recursive-choice values, collections, closures,
+  and imported/standard-library functions/choices; guards are read-only and excluded
+  from exhaustiveness coverage; temporary cleanup is implemented for algebraic inspect
+  scrutinees/fallbacks, not arbitrary heap expressions; LLVM layout stores variant
+  payloads side-by-side instead of a maximized union/niche layout.
+
 ## [Unreleased] — Phase 2: Compiler frontend
+
+### Added — ownership and borrowing engine v1
+
+- CFG-based ownership/borrow analysis in `sushi-ownership` (`src/cfg.rs`):
+  leaf-place partial-move states (`Init`/`Moved`/`Dropped`/`Uninit` bit lattices),
+  branch/loop fixpoint data-flow, borrow-token overlap checks (immutable/mutable,
+  nested/reborrow, disjoint fields), parameter view rules, returned-borrow
+  elision/lifetime validation, and drop scheduling for normal and early exits.
+- SIR gains explicit ownership operations `MoveOut`, `Reinitialize`, `Borrow`,
+  `EndBorrow`, `DropPlace`; the verifier now runs ownership data-flow and rejects
+  double moves, moves/drops while borrowed, conflicting borrows, inactive
+  end-borrows, duplicate drops, moves of partially moved aggregates, and use after
+  destruction. Optimizer and LLVM emitter preserve the new operations.
+- Lowering instruments cleanup-capable locals and nested fields with runtime drop
+  flags (`alive` + per-cleanup-action flags), emits explicit ownership operations,
+  drops locals on early `give back`, loop `stop`/`continue`, overwrite and normal
+  scope exit in reverse declaration order, tracks moved fields/partial destruction,
+  and skips borrowed/moved/uninitialized values.
+- Formal rules and algorithm documented in `architecture/ownership-analysis.md`.
+- 18 new regression tests: 7 CFG ownership/borrow/lifetime tests, 6 native
+  early-return/reassignment/partial-move/nested-cleanup/borrowed-parameter tests
+  with exact stdout, 5 SIR ownership-verifier tests. Workspace suite is 162 tests.
+- Known limits: returned-borrow lifetimes are lexical/conservative (not full NLL
+  last-use); closure block bodies remain AST-validated; choices/collections/
+  closures/attempt/inspect native lowering still pending.
+
+### Added — milestone 4.3 core (structures, methods, operator dispatch and cleanup drops)
+
+- SIR gains structure layouts (`Module.structs`) and `FieldPtr` GEP instructions with
+  verifier layout/index/type checks; LLVM emits aggregate struct values, field
+  pointers, loads/stores and by-value calls/passes.
+- Lowering supports concrete structure construction with named fields, field
+  reads/writes, implementation methods with `this`, contract method dispatch,
+  operator overloading through `Addable`/`Equal`/`Ordered` implementations,
+  `Displayable` used by `show`, `clone` value copy, move tracking for owned call
+  arguments, and `Cleanup.clean_up` drops for overwritten locals and scope exit in
+  reverse declaration order (borrowed/changing receivers and parameters are not
+  dropped).
+- Native tests now compile and execute **10** example programs: the previous 7 plus
+  `structures`, `operator-overloading` and `destructors`, with exact stdout assertions
+  (including cleanup order and replacement drops).
+
+### Added — milestone 4.6 core (SIR optimization passes)
+
+- New `sushi-opt` crate with Type-aware constant folding (integer wrapping by
+  width/signedness, defined shift out-of-range results, boolean ops, decimal ops and
+  comparisons) and fixed-point dead-code elimination that preserves side-effecting
+  calls, stores, allocas and drops. The driver verifies SIR before and after
+  optimization; 3 optimizer tests cover folding, wrapping/shift semantics, side-effect
+  preservation and post-pass verification. Workspace suite is 144 tests.
+
+### Added — milestones 4.1–4.2 (native core lowering, LLVM backend, runtime, driver)
+
+- `sushi-lower` lowers a checked core subset of Sushi (free functions, parameters,
+  local `remember`/`set`, integer/decimal/text/truth literals, unary/binary operators,
+  comparisons, conversions, calls, `show`, `give back`, `when`, `repeat while`,
+  `repeat for each ... from ... to`, loop control and unsafe regions) to SIR using
+  stack slots (`Alloca`/`Load`/`Store`), with explicit unsupported-feature errors
+  instead of fake lowering.
+- `sushi-llvm` emits textual LLVM 18 IR for SIR: typed scalar ops, decimal IEEE
+  operations, checked-width shifts with defined out-of-range results, control flow,
+  runtime calls and a native C `main` wrapper. Lacks LLVM 18 on the host were solved
+  by fetching LLVM 18.1.3 tool files locally (`llc`) and using the system linker.
+- New `sushi-runtime` static library crate providing native `show`, text join and
+  numeric/text conversion helpers for the current native subset.
+- New `sushi-driver` crate and `sushi` CLI (`check`, `build`, `emit-ir`, `run`)
+  implementing module loading, parser/type/ownership diagnostics, SIR verification,
+  LLVM emission, `llc` object generation and `cc` linking.
+- 3 native integration tests compile and execute **hello-world, variables, arithmetic,
+  constants, conditions, loops and functions** natively with exact stdout assertions
+  (including wrapping shifts and decimal formatting), plus diagnostic and
+  unsupported-lowering tests. Workspace suite is 141 tests; clippy/fmt clean.
+- Remaining milestones 4.3–4.8 and Phases 5–8 (aggregates/lists/maps/choices,
+  ownership lowering/runtime drops, generics/contracts/closures native lowering,
+  optimization passes, full runtime/memory system, standard-library implementation,
+  tools and benchmarks) are not implemented yet; the driver reports clear errors for
+  source constructs outside the native subset.
+
+### Added — milestone 4.0 (SIR definition, builder and verifier)
+
+- New `sushi-ir` crate with typed SSA IR (`Module`, `Function`, `BasicBlock`,
+  `Instruction`, `Terminator`, `ValueId`, `BlockId`), primitive constants/operators,
+  calls, drops, branches and traps.
+- `FunctionBuilder` for emitting SSA functions/blocks and `verify_module` checking
+  duplicate definitions, use-before-definition, operand/return/branch types, unknown
+  block targets and call destination rules.
+- 4 verifier integration tests, bringing the workspace suite to 138 tests. Lowering,
+  optimization passes, LLVM backend, runtime, standard-library implementation and
+  tooling remain to be implemented.
+
+### Added — Phase 3 semantic engine (milestones 3.0–3.7 core)
+
+- `sushi-hir`: resolved `Type` representation, module interfaces for structures,
+  choices, contracts, functions, constants, externals, implementations and imports,
+  canonical-name type lowering, prelude contracts + `Problem`, standard-library module
+  interfaces, duplicate/unknown-type/private-access/implementation-conformance
+  checks (`E0200`–`E0205`, `E0315`).
+- `sushi-types`: bidirectional expression checking, integer literal context typing,
+  generic instantiation with unification and occurs check, contract bounds
+  (`E0305`), structure/choice constructors, named arguments, method resolution for
+  built-ins, contract implementations and generic bounds, operator overloading,
+  conversions (`E0310`), Displayable checks, pattern typing, exhaustiveness and
+  reachability (`E0307`/`E0308`), recursive-type cycle detection, constant-expression
+  validation (`E0317`) and return-path checking (`E0312`). Typed side tables cover
+  expressions, places, patterns, bindings, resolutions and resolved calls.
+- `sushi-ownership`: flow-sensitive initialized/moved/partial-field states, moves and
+  use-after-move (`E0400`), uninitialized/attempt-fallthrough uses (`E0401`), mutation
+  of immutable/borrowed places (`E0402`), temporary and persistent borrow conflicts
+  (`E0403`), moves out of borrowed/immutable/indexed places (`E0404`), closure capture
+  moves and forbidden borrow captures (`E0405`), scratch-region escape checks
+  (`E0407`), loop-control placement (`E0408`) and Sendable checks at thread/channel
+  boundaries (`E0406`).
+- New semantic diagnostic registry entries `E0200`–`E0205`, `E0300`–`E0317` and
+  `E0400`–`E0409` in `sushi-diagnostics`.
+- 15 new integration tests (4 HIR interface tests, 6 type-checker tests, 5 ownership
+  tests), bringing the workspace suite to 134 tests. All 35 complete example programs
+  (36 source files, including the imported geometry module) type-check and pass
+  ownership/borrow checking with zero diagnostics.
+- Known limits: borrow analysis is statement/expression-scoped (no full CFG NLL
+  dataflow for returned borrows), region-escape analysis is conservative but
+  heuristic, and Sendable closure-capture checking covers direct closure arguments at
+  thread/channel boundaries. Code generation, runtime, stdlib implementation, tools
+  and benchmarks are still future phases.
+
+### Added — milestone 2.5 (parser recovery and conformance harness)
+
+- Manifest-driven syntax conformance harness (`sushi-syntax/tests/conformance.rs`)
+  reading `tests/conformance/manifest.tsv` with 18 cases covering a full-syntax
+  positive sample, every lexical code `E0001`–`E0007`, every parser code
+  `E0100`–`E0108`, and a multi-error file that verifies recovery to later
+  declarations. The runner checks exact diagnostic code sequences in source order,
+  rejects duplicate IDs/references and fails if any case file is unreferenced.
+- Explicit multi-diagnostic recovery regression test: malformed `remember`, missing
+  expression in a statement, missing return type, and missing constant initialiser
+  are all reported in one file while the enclosing declarations and a final valid
+  function are recovered.
+- Workspace suite is now 119 integration tests. Phase 2 exit gate met: the full
+  untyped frontend is covered by positive/negative/edge/recovery/fuzz/round-trip/
+  conformance tests and all 36 example files parse with zero diagnostics.
+
+### Added — milestone 2.4 (expression, place and pattern parser)
+
+- Complete expression AST in `sushi-syntax`: integer/decimal/text/truth/nothing/none
+  literals (with an `Eq`-compatible `DecimalValue` wrapper), `this`, identifiers,
+  parenthesized expressions, list/map collection literals, closures with optional
+  parameters and expression or block bodies, `some`/`success`/`failure`/`box`/`unbox`,
+  `address of` places, `load ... as Type`, `null pointer to Type`, `convert ... to
+  Type`, calls with positional and named arguments, field/path chains, indexing,
+  unary operators (`not`, `minus`, `bitwise not`) and all binary operators and
+  comparisons.
+- Explicit precedence and associativity per `specification/grammar.ebnf` §7 via
+  precedence climbing: `or` < `and` < prefix `not` < single non-associative comparison
+  < `bitwise or` < `bitwise exclusive or` < `bitwise and` < shifts < `joined with` <
+  additive < multiplicative < unary < postfix. `not` binds looser than comparison and
+  tighter than `and`; a comparison cannot be chained or take `not` as its right
+  operand. Named call arguments use LL(2) detection (`identifier =`).
+- Places (`this`/identifier bases with `.field` and `[expression]` chains) are parsed
+  structurally for `set` targets and `address of`. The full pattern grammar parses
+  optional-payload qualified constructors (`Shape.circle(radius)`, `Shape.point`),
+  `box`/`some`/`success`/`failure`, `none`, optionally negative integer/decimal
+  literals, text/truth literals and bare-identifier bindings.
+- New `E0108` `EXPECTED_PLACE` diagnostic. Expression and pattern nesting are bounded
+  at 64 levels with `E0106`; delimiter-consuming constructs recover over-deep
+  subexpressions to their matching closer, over-deep patterns are skipped iteratively,
+  and `Missing` placeholder nodes appear only in parses with diagnostics (enforced by
+  the fuzz-smoke invariant checker). Array-length stop rules at `or` and
+  parameter-like `and` are preserved, while nested delimited subexpressions reset the
+  context flags.
+- `debug_print(module, source)` now prints expressions, places and patterns from the
+  AST instead of copying source slices: parentheses retained in the AST are printed,
+  decimal literals always include a decimal point with shortest round-trip digits, and
+  comments (including comments inside expressions) are dropped. The printer remains
+  parse-idempotent and canonical.
+- 12 new integration tests (11 parser tests covering precedence/associativity, all
+  comparison phrases, unary/pointer/conversion/collection/postfix forms, closures,
+  all pattern forms, malformed expression and pattern diagnostics, non-associative
+  comparisons, `not` placement, unqualified pattern splitting, and expression/pattern
+  `E0106` recovery; 1 round-trip test for expressions, closures, patterns and literal
+  formatting), bringing the workspace suite to 117 tests. All 36 example files now
+  parse the full expression and pattern grammar with zero diagnostics and round-trip
+  through the debug printer; golden AST snapshots were regenerated for the new nodes.
+- Known grammar/whitespace boundaries recorded in risk R-11: `foo(x)` in a pattern
+  position parses as binding `foo` followed by expression statement `(x)`; a
+  parameterless `taking` block closure whose first statement starts with an identifier
+  is ambiguous with a closure parameter; expression statements can still absorb a
+  following `(`/`[`/operator starter without newlines.
+
+### Added — milestone 2.3 (statement parser and debug printer)
+
+- Statement AST and parser in `sushi-syntax` for every statement form: `remember`
+  (with optional `as Type`), `set`, `show`, `give back` (with or without a value),
+  `when`/`otherwise when`/`otherwise`, `repeat` (range, `for each` with optional
+  `changing`, `moving` collections and `repeat while`), `inspect` (with optional
+  `moving`, `case` patterns and `otherwise`), `attempt` (with optional `as` binding
+  and `otherwise` handler), `within scratch region`, `unsafe`, `stop repeating`,
+  `continue repeating`, `store` and expression statements.
+- Blocks are structured as `Block { id, span, statements, end_span }`; blocks end at
+  `end`, clause keywords (`otherwise`, `case`) or top-level declaration starters
+  without requiring newlines or semicolons. Terminated constructs own their `end`;
+  clause blocks leave `end_span` empty.
+- Deferred expression and pattern scanning handles balanced calls/containers/indexes,
+  `taking ... end` closure bodies, contextual `as` (`load ... as Type`,
+  `attempt ... as name`, `store ... as Type`), and nested `when` inside an
+  `inspect`/`attempt` `otherwise` clause. Expressions, patterns, constant
+  initialisers and `array ... with` lengths remain deferred source spans, not parsed.
+- New `E0107` `EXPECTED_PATTERN` diagnostic. Statement nesting and pattern depth are
+  bounded at 64 levels (`E0106`); over-deep patterns are skipped iteratively so
+  recovery does not cascade stray diagnostics. Malformed headers (`repeat`, `attempt`,
+  `remember`, `set`, `within`, `store`) recover without swallowing the next
+  statement or losing the enclosing `end`.
+- `debug_print(module, source)` canonical debug printer emits parseable Sushi from the
+  AST: declarations, types and statement structure are re-printed with canonical
+  indentation, documentation comments and escaped text are preserved, and deferred
+  expression/pattern spans are copied verbatim from the source. Non-documentation
+  comments outside deferred spans are not in the AST and are dropped. The printer is
+  print-idempotent on parsed source.
+- 18 new integration tests (12 parser tests covering all 17 statement forms,
+  no-newline boundaries, contextual `as`, closure bodies, `E0107`, missing clauses,
+  missing `end`, statement/pattern `E0106`, recovery and statement fuzz smoke; 6
+  round-trip tests covering all 36 example files, all declaration/statement forms,
+  empty modules, escaped text/docs, deferred comments and canonical whitespace; plus
+  a third golden AST fixture for statements), bringing the workspace suite to 105
+  tests. All 36 example files lex and parse through statements with zero diagnostics
+  and round-trip through the debug printer; deferred expressions and patterns are not
+  grammar-validated or type-checked.
+- Known grammar boundaries recorded in risk R-11: whitespace-insensitive expression
+  statements can absorb a following statement that starts with `(`, `[` or an
+  operator such as `minus`/`bitwise`; `as` is contextual.
 
 ### Added — milestone 2.2 (AST + declaration/type parser)
 
@@ -72,9 +427,7 @@ Phase 1 specification is ratified.
 
 ### Not yet implemented
 
-- Statement, expression and pattern parsers, extended recovery and conformance
-  harness (milestones 2.3–2.5). Bodies, constant initialisers and array lengths are
-  currently raw spans.
+- Extended parser recovery and the rule-by-rule conformance harness (milestone 2.5).
 - Semantic engine, ownership/borrow checking, SIR, LLVM backend, runtime, standard
   library, tooling and benchmarks.
 

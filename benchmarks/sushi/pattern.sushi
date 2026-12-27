@@ -1,0 +1,33 @@
+define choice Tag
+    case alpha
+    case beta with value as whole number
+end
+
+define class_of with input as option of Tag giving whole number
+    inspect input
+    case some(Tag.alpha)
+        give back 1
+    case some(Tag.beta(value)) guarded by value is greater than 100
+        give back 2
+    case some(Tag.beta(value))
+        give back value
+    case none
+        give back 0
+    end
+end
+
+define main giving nothing
+    remember total as whole number = 0
+    repeat for each i from 0 to 4999999
+        remember input as option of Tag = none
+        when i modulo 4 is equal to 1
+            set input to some(Tag.alpha)
+        otherwise when i modulo 4 is equal to 2
+            set input to some(Tag.beta(i))
+        otherwise when i modulo 4 is equal to 3
+            set input to some(Tag.beta(7))
+        end
+        set total to total plus class_of(input)
+    end
+    show total
+end

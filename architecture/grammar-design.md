@@ -105,6 +105,9 @@ resolution). Known points and resolutions:
    notes this precedence explicitly.
 3. **Conditional `when` vs pattern cases.** Pattern matching uses `case`, so a
    conditional `when` inside a case body cannot be confused with the next case.
+   Pattern guards use the unambiguous phrase `case pattern guarded by condition`
+   (`guarded` is reserved) rather than `when`, because an existing case body may begin
+   with a `when` statement.
 4. **`Shape.circle(x)` and `module.function(x)`.** Both parse as a path followed by a
    call or as a field access followed by a call; the resolver classifies the head
    (`Shape` is a type/choice, `module` is a module, a value is a struct) and reports

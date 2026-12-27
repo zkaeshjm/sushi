@@ -4,6 +4,15 @@ members = [
     "crates/sushi-source",
     "crates/sushi-diagnostics",
     "crates/sushi-syntax",
+    "crates/sushi-hir",
+    "crates/sushi-types",
+    "crates/sushi-ownership",
+    "crates/sushi-ir",
+    "crates/sushi-runtime",
+    "crates/sushi-llvm",
+    "crates/sushi-lower",
+    "crates/sushi-driver",
+    "crates/sushi-opt",
 ]
 
 [workspace.package]
@@ -16,6 +25,9 @@ authors = ["The Sushi Language Project Contributors"]
 [workspace.dependencies]
 sushi-source = { path = "crates/sushi-source" }
 sushi-diagnostics = { path = "crates/sushi-diagnostics" }
+sushi-syntax = { path = "crates/sushi-syntax" }
+sushi-hir = { path = "crates/sushi-hir" }
+sushi-types = { path = "crates/sushi-types" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

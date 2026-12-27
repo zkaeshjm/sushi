@@ -1,0 +1,60 @@
+## Statement forms.
+define showcase with
+    value as option of whole number and
+    items as changing list of text
+giving result of whole number or text
+    remember total = 0
+    remember count as natural number = 1
+    set total to total plus 1
+    set items[0] to "changed"
+    show "total " joined with convert total to text
+    give back success(total)
+    when total is equal to 0
+        show "zero"
+    otherwise when total is less than 0
+        show "negative"
+    otherwise
+        show "positive"
+    end
+    repeat for each index from 0 to 10
+        when index is equal to 5
+            continue repeating
+        end
+        when index is greater than 8
+            stop repeating
+        end
+        show index
+    end
+    repeat for each changing item in items
+        set item to "updated"
+    end
+    repeat for each item in moving items
+        show item
+    end
+    repeat while total is greater than 0
+        set total to total minus 1
+    end
+    inspect moving value
+    case some(number)
+        show number
+    case none
+        show "none"
+    otherwise
+        show "other"
+    end
+    attempt parse(value) as parsed
+    otherwise problem
+        show problem
+    end
+    attempt fallback()
+    otherwise problem
+        give back failure(problem)
+    end
+    within scratch region
+        remember temporary = [1, 2, 3]
+    end
+    unsafe
+        store 1 into address of total as whole number
+    end
+    notify(total)
+end
