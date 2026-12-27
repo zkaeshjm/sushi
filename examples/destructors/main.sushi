@@ -1,0 +1,25 @@
+# Types implementing Cleanup run clean_up when dropped. Locals drop in reverse
+# declaration order; owned parameters drop after the callee's locals.
+define structure Tracked
+    label is text
+end
+
+implement Cleanup for Tracked
+    define clean_up with changing this giving nothing
+        show "cleaning up " joined with this.label
+    end
+end
+
+define consume with item as Tracked giving nothing
+    show "using " joined with item.label
+end
+
+define main giving nothing
+    remember first = Tracked(label = "first")
+    remember second = Tracked(label = "second")
+    remember third = Tracked(label = "third")
+
+    set second to Tracked(label = "second replacement")
+    consume(third)
+    show "end of main"
+end

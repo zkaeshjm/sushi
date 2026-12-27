@@ -1,0 +1,29 @@
+# Arrays have a compile-time length and inline storage. Indexing traps outside
+# the valid range; a changing loop can update elements in place.
+define main giving nothing
+    remember scores as array of whole number with 4 = [72, 85, 90, 60]
+    show scores.length()
+
+    repeat for each changing score in scores
+        when score is less than 60
+            set score to 60
+        end
+    end
+
+    set scores[1] to 100
+    show scores[0]
+    show scores[3]
+
+    remember total as whole number = 0
+    repeat for each score in scores
+        set total to total plus score
+    end
+    show total
+
+    inspect scores.get(2)
+    case some(value)
+        show value
+    case none
+        show "missing"
+    end
+end

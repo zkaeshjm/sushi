@@ -1,0 +1,4 @@
+# The smallest complete Sushi program.
+define main giving nothing
+    show "Hello, world!"
+end

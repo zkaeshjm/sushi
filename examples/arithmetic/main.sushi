@@ -1,0 +1,34 @@
+# Word operators, explicit conversion, and defined integer wrapping.
+define main giving nothing
+    remember a as whole number = 17
+    remember b as whole number = 5
+
+    remember sum = a plus b
+    remember difference = a minus b
+    remember product = a multiplied by b
+    remember quotient = a divided by b
+    remember remainder = a modulo b
+    remember negative = minus a
+    remember average = (convert a to decimal plus convert b to decimal) divided by 2.0
+
+    show sum
+    show difference
+    show product
+    show quotient
+    show remainder
+    show negative
+    show average
+
+    # byte arithmetic wraps modulo 256: 250 + 10 = 4.
+    remember low as byte = 250
+    remember wrapped = low plus 10
+    show wrapped
+
+    # Shifts are defined for every count; shifting a 32-bit value by its width
+    # gives 0, while a 64-bit value shifted by 32 keeps the higher bits.
+    remember bits as small whole number = 1 shifted left by 31
+    remember one as small whole number = 1
+    show bits
+    show one shifted left by 32
+    show 1 shifted left by 32
+end

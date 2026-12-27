@@ -1,0 +1,336 @@
+(* ============================================================================
+   Sushi Language Specification — Preliminary EBNF Grammar
+   Version: 0.1-draft (Phase 1)
+   Status:  Normative grammar for v0.1; hand-written, not yet machine-validated.
+
+   Conventions:
+   - Terminals are double-quoted literal words or punctuation.
+   - The word "number" inside the integer type names is a contextual word: it
+     lexes as an identifier and is accepted here; it may also be used as an
+     ordinary identifier elsewhere.
+   - Whitespace and comments separate tokens and are otherwise insignificant;
+     there are no newline or semicolon tokens.
+   - Blocks are brace-free and closed by "end"; clause keywords ("end",
+     "otherwise", "case") are reserved and cannot begin an expression or
+     statement, which makes statement lists unambiguous for LL(k) parsing.
+   - "otherwise" inside "when" binds to the nearest unmatched "when".
+   - Semantic restrictions (typing, ownership, constness, unsafe context) are
+     specified in the other specification chapters and are not repeated here.
+   ============================================================================ *)
+
+(* ----------------------------------------------------------------------------
+   1. Programs and top-level declarations
+   ---------------------------------------------------------------------------- *)
+
+program          = { top_level } ;
+
+top_level        = [ visibility ] , declaration ;
+
+visibility       = "public" | "private" ;
+
+declaration      = function_declaration
+                 | structure_declaration
+                 | choice_declaration
+                 | contract_declaration
+                 | implementation_declaration
+                 | constant_declaration
+                 | import_declaration
+                 | external_declaration ;
+
+(* ----------------------------------------------------------------------------
+   2. Functions, generics and parameters
+   ---------------------------------------------------------------------------- *)
+
+function_declaration = "define" , identifier , [ generic_parameters ] ,
+                       [ parameter_clause ] , "giving" , type , block , "end" ;
+
+generic_parameters   = "of" , type_parameter , { "," , type_parameter } ;
+
+type_parameter       = identifier , [ "following" , contract_bound , { "and" , contract_bound } ] ;
+
+contract_bound       = qualified_name ;
+
+parameter_clause     = "with" , parameter , { "and" , parameter } ;
+
+parameter            = identifier , "as" , type ;
+
+(* ----------------------------------------------------------------------------
+   3. Structures, choices, contracts and implementations
+   ---------------------------------------------------------------------------- *)
+
+structure_declaration = "define" , "structure" , identifier , [ generic_parameters ] ,
+                        field_declaration , { field_declaration } , "end" ;
+
+field_declaration     = identifier , "is" , type ;
+
+choice_declaration    = "define" , "choice" , identifier , [ generic_parameters ] ,
+                        case_declaration , { case_declaration } , "end" ;
+
+case_declaration      = "case" , identifier , [ "with" , case_field , { "and" , case_field } ] ;
+
+case_field            = identifier , "as" , type ;
+
+contract_declaration  = "define" , "contract" , identifier , [ generic_parameters ] ,
+                        [ "following" , qualified_name , { "and" , qualified_name } ] ,
+                        method_signature , { method_signature } , "end" ;
+
+method_signature      = "define" , identifier , [ method_parameter_clause ] , "giving" , type ;
+
+method_parameter_clause = "with" , method_parameter , { "and" , method_parameter } ;
+
+method_parameter      = receiver_parameter | parameter ;
+
+receiver_parameter    = ( "changing" | "owning" ) , "this" ;
+
+implementation_declaration = "implement" , contract_type , "for" , type ,
+                             method_definition , { method_definition } , "end" ;
+
+contract_type         = qualified_name , [ "of" , type , { "," , type } ] ;
+
+method_definition     = "define" , identifier , [ method_parameter_clause ] ,
+                        "giving" , type , block , "end" ;
+
+(* ----------------------------------------------------------------------------
+   4. Constants, imports and external declarations
+   ---------------------------------------------------------------------------- *)
+
+constant_declaration  = "constant" , identifier , [ "as" , type ] , "=" , expression ;
+
+import_declaration    = "use" , "module" , identifier ,
+                        [ "from" , text_literal ] , [ "as" , identifier ] ;
+
+external_declaration  = "external" , text_literal , "function" , identifier ,
+                        [ parameter_clause ] , "giving" , type ;
+
+(* ----------------------------------------------------------------------------
+   5. Types
+   ---------------------------------------------------------------------------- *)
+
+type                  = "borrowed" , type
+                      | "changing" , type
+                      | "shared" , type
+                      | base_type ;
+
+base_type             = integer_type
+                      | "byte"
+                      | "decimal"
+                      | "truth"
+                      | "text"
+                      | "nothing"
+                      | "option" , "of" , type
+                      | "result" , "of" , type , "or" , type
+                      | "list" , "of" , type
+                      | "map" , "from" , type , "to" , type
+                      | "array" , "of" , type , "with" , expression
+                      | "box" , "of" , type
+                      | function_type
+                      | "raw" , "pointer" , "to" , type
+                      | "Self"
+                      | named_type ;
+
+integer_type          = "whole" , "number"
+                      | "natural" , "number"
+                      | "small" , "whole" , "number" ;
+
+named_type            = qualified_name , [ "of" , type , { "," , type } ] ;
+
+function_type         = "function" , "from" , "(" , [ type , { "," , type } ] , ")" ,
+                        "to" , type ;
+
+qualified_name        = identifier , { "." , identifier } ;
+
+(* "expression" in an array length is restricted semantically to a compile-time
+   constant of type natural number; see specification/type-system.md §9. *)
+
+(* ----------------------------------------------------------------------------
+   6. Blocks and statements
+   ---------------------------------------------------------------------------- *)
+
+block                 = { statement } ;
+
+statement             = remember_statement
+                      | set_statement
+                      | show_statement
+                      | give_back_statement
+                      | when_statement
+                      | repeat_statement
+                      | inspect_statement
+                      | attempt_statement
+                      | within_statement
+                      | unsafe_statement
+                      | stop_statement
+                      | continue_statement
+                      | store_statement
+                      | expression ;
+
+remember_statement    = "remember" , identifier , [ "as" , type ] , "=" , expression ;
+
+set_statement         = "set" , place , "to" , expression ;
+
+show_statement        = "show" , expression ;
+
+give_back_statement   = "give" , "back" , [ expression ] ;
+
+stop_statement        = "stop" , "repeating" ;
+
+continue_statement    = "continue" , "repeating" ;
+
+store_statement       = "store" , expression , "into" , expression , "as" , type ;
+
+place                 = ( "this" | identifier ) ,
+                        { "." , identifier | "[" , expression , "]" } ;
+
+when_statement        = "when" , expression , block ,
+                        { "otherwise" , "when" , expression , block } ,
+                        [ "otherwise" , block ] , "end" ;
+
+repeat_statement      = "repeat" , repeat_clause , block , "end" ;
+
+repeat_clause         = "for" , "each" , identifier , "from" , expression , "to" , expression
+                      | "for" , "each" , [ "changing" ] , identifier , "in" ,
+                        [ "moving" ] , expression
+                      | "while" , expression ;
+
+inspect_statement     = "inspect" , [ "moving" ] , expression ,
+                        case_clause , { case_clause } ,
+                        [ "otherwise" , block ] , "end" ;
+
+case_clause           = "case" , pattern , block ;
+
+attempt_statement     = "attempt" , expression , [ "as" , identifier ] ,
+                        "otherwise" , identifier , block , "end" ;
+
+within_statement      = "within" , "scratch" , "region" , block , "end" ;
+
+unsafe_statement      = "unsafe" , block , "end" ;
+
+(* An expression used as a statement must have type "nothing"; see
+   specification/type-system.md. "store_statement" and the raw pointer
+   expressions are permitted only inside an unsafe block. *)
+
+(* ----------------------------------------------------------------------------
+   7. Expressions and precedence (lowest to highest)
+   ---------------------------------------------------------------------------- *)
+
+expression            = or_expression ;
+
+or_expression         = and_expression , { "or" , and_expression } ;
+
+and_expression        = not_expression , { "and" , not_expression } ;
+
+not_expression        = "not" , not_expression | comparison_expression ;
+
+comparison_expression = bit_or_expression ,
+                        [ comparison_operator , bit_or_expression ] ;
+
+comparison_operator   = "is" , "equal" , "to"
+                      | "is" , "not" , "equal" , "to"
+                      | "is" , "less" , "than"
+                      | "is" , "greater" , "than"
+                      | "is" , "at" , "most"
+                      | "is" , "at" , "least" ;
+
+bit_or_expression     = bit_xor_expression ,
+                        { "bitwise" , "or" , bit_xor_expression } ;
+
+bit_xor_expression    = bit_and_expression ,
+                        { "bitwise" , "exclusive" , "or" , bit_and_expression } ;
+
+bit_and_expression    = shift_expression ,
+                        { "bitwise" , "and" , shift_expression } ;
+
+shift_expression      = join_expression , { shift_operator , join_expression } ;
+
+shift_operator        = "shifted" , "left" , "by"
+                      | "shifted" , "right" , "by" ;
+
+join_expression       = additive_expression , { "joined" , "with" , additive_expression } ;
+
+additive_expression   = multiplicative_expression ,
+                        { ( "plus" | "minus" ) , multiplicative_expression } ;
+
+multiplicative_expression = unary_expression ,
+                        { ( "multiplied" , "by" | "divided" , "by" | "modulo" ) ,
+                          unary_expression } ;
+
+unary_expression      = "minus" , unary_expression
+                      | "bitwise" , "not" , unary_expression
+                      | "convert" , unary_expression , "to" , type
+                      | postfix_expression ;
+
+postfix_expression    = primary_expression , { postfix_part } ;
+
+postfix_part          = "(" , [ argument , { "," , argument } ] , ")"
+                      | "." , identifier
+                      | "[" , expression , "]" ;
+
+(* LL(2): a named argument is an identifier followed by "=". "=" is not an
+   expression operator, so the alternatives are disjoint after two tokens. *)
+argument              = identifier , "=" , expression
+                      | expression ;
+
+primary_expression    = literal
+                      | "some" , "(" , expression , ")"
+                      | "success" , "(" , expression , ")"
+                      | "failure" , "(" , expression , ")"
+                      | "box" , "(" , expression , ")"
+                      | "unbox" , "(" , expression , ")"
+                      | "address" , "of" , place
+                      | "load" , expression , "as" , type
+                      | "null" , "pointer" , "to" , type
+                      | "this"
+                      | identifier
+                      | "(" , expression , ")"
+                      | "[" , [ collection_entry , { "," , collection_entry } ] , "]"
+                      | closure_expression ;
+
+collection_entry      = expression , [ ":" , expression ] ;
+
+closure_expression    = "taking" , [ closure_parameter , { "and" , closure_parameter } ] ,
+                        closure_body ;
+
+closure_body          = "giving" , expression
+                      | block , "end" ;
+
+closure_parameter     = identifier , [ "as" , type ] ;
+
+literal               = integer_literal
+                      | decimal_literal
+                      | text_literal
+                      | "true" | "false"
+                      | "nothing"
+                      | "none" ;
+
+(* ----------------------------------------------------------------------------
+   8. Patterns
+   ---------------------------------------------------------------------------- *)
+
+pattern               = "box" , "(" , pattern , ")"
+                      | "some" , "(" , pattern , ")"
+                      | "none"
+                      | "success" , "(" , pattern , ")"
+                      | "failure" , "(" , pattern , ")"
+                      | constructor_pattern
+                      | literal_pattern
+                      | identifier ;
+
+constructor_pattern   = identifier , "." , identifier , { "." , identifier } ,
+                        [ "(" , pattern , { "," , pattern } , ")" ] ;
+
+literal_pattern       = [ "minus" ] , ( integer_literal | decimal_literal )
+                      | text_literal | "true" | "false" ;
+
+(* A bare identifier in a pattern is a binding pattern; a zero-field choice case
+   must be written qualified (e.g. Shape.point). "otherwise" is a wildcard and is
+   handled by inspect_statement, not by pattern. *)
+
+(* ----------------------------------------------------------------------------
+   9. Terminals (see specification/lexical-rules.md for reserved words and
+      literal syntax)
+   ---------------------------------------------------------------------------- *)
+
+identifier            = (* [A-Za-z_][A-Za-z0-9_]*, excluding reserved words;
+                           "_" alone is not a valid identifier *) ;
+integer_literal       = (* decimal or 0x hexadecimal digits with underscores *) ;
+decimal_literal       = (* digits "." digits, optional exponent *) ;
+text_literal          = (* double-quoted UTF-8 with escapes *) ;

@@ -1,0 +1,17 @@
+# Constants are evaluated at compile time and can be used in other constants.
+constant MAX_STUDENTS as natural number = 100
+constant COURSE_TITLE = "Sushi 101"
+constant PASSING_SCORE as whole number = 50
+constant DOUBLE_PASSING = PASSING_SCORE multiplied by 2
+
+define main giving nothing
+    show COURSE_TITLE
+    show PASSING_SCORE
+    show DOUBLE_PASSING
+
+    when MAX_STUDENTS is greater than 50
+        show "room for a class"
+    otherwise
+        show "small class"
+    end
+end

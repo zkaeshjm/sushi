@@ -1,0 +1,13 @@
+# Raw pointer operations live only inside unsafe blocks. This example takes the
+# address of a live local, reads it, writes it, and observes the change.
+define main giving nothing
+    remember value as whole number = 10
+
+    unsafe
+        remember location = address of value
+        show load location as whole number
+        store 42 into location as whole number
+    end
+
+    show value
+end

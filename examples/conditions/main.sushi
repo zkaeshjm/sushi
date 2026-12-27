@@ -1,0 +1,27 @@
+# when / otherwise when / otherwise. Conditions must have type truth;
+# there is no truthiness.
+define main giving nothing
+    remember age as whole number = 20
+    when age is greater than 18
+        show "Adult"
+    otherwise
+        show "Minor"
+    end
+
+    remember score as whole number = 85
+    when score is at least 90
+        show "A"
+    otherwise when score is at least 80
+        show "B"
+    otherwise when score is at least 70
+        show "C"
+    otherwise
+        show "F"
+    end
+
+    remember raining = false
+    # not binds looser than comparison: (not raining) and (age > 10)
+    when not raining and age is greater than 10
+        show "Go outside"
+    end
+end

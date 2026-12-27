@@ -1,0 +1,50 @@
+## Geometry helpers.
+## Second doc line.
+public define distance of Point following Equal and Displayable with
+    first as borrowed Point and
+    second as borrowed Point and
+    scale as decimal
+giving result of decimal or Text
+    give back success(0.0)
+end
+
+private define helper giving nothing
+end
+
+## A point.
+public define structure Point
+    x is decimal
+    y is decimal
+end
+
+define choice Shape
+    case circle with radius as decimal
+    case rectangle with width as decimal and height as decimal
+    case empty
+end
+
+define contract Equal
+    define equals with other as borrowed Self giving truth
+end
+
+define contract Ordered following Equal
+    define compare with other as borrowed Self giving whole number
+end
+
+public implement Ordered for Point
+    define compare with other as borrowed Point giving whole number
+        give back 0
+    end
+    define equals with other as borrowed Point giving truth
+        give back true
+    end
+end
+
+## Maximum items.
+constant MAX_ITEMS as natural number = 100
+
+constant MESSAGE = "hello" joined with " world"
+
+use module geometry from "geometry.sushi" as geo
+use module filesystem
+private external "sushi_abs" function c_abs with value as small whole number giving small whole number

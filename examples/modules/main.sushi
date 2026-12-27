@@ -1,0 +1,12 @@
+# The module path is resolved relative to this file. Access to its declarations
+# is through the module alias `geo`.
+use module geometry from "geometry.sushi" as geo
+
+define main giving nothing
+    remember square as geo.Rectangle = geo.unit_square()
+    show geo.describe(square)
+    show geo.area(square)
+
+    remember card as geo.Rectangle = geo.Rectangle(width = 2.0, height = 3.0)
+    show geo.describe(card)
+end

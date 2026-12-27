@@ -1,0 +1,26 @@
+# Functions are declared at top level, recurse freely, and must return on every
+# reachable path when the return type is not nothing.
+define factorial with n as whole number giving whole number
+    when n is at most 1
+        give back 1
+    end
+    give back n multiplied by factorial(n minus 1)
+end
+
+define gcd with a as whole number and b as whole number giving whole number
+    remember first_value = a
+    remember second_value = b
+    repeat while second_value is not equal to 0
+        remember remainder = first_value modulo second_value
+        set first_value to second_value
+        set second_value to remainder
+    end
+    give back first_value
+end
+
+define main giving nothing
+    show factorial(0)
+    show factorial(5)
+    show gcd(48, 18)
+    show gcd(17, 5)
+end

@@ -1,0 +1,30 @@
+# A Lock protects a value with a mutex. Cloning the handle shares the same lock;
+# `with_lock` gives a changing view only for the duration of the closure.
+use module synchronization
+use module threads
+
+define add_many with lock as synchronization.Lock of whole number and amount as whole number giving nothing
+    repeat for each n from 1 to amount
+        synchronization.with_lock(lock, taking value as changing whole number
+            set value to value plus 1
+        end)
+    end
+end
+
+define main giving nothing
+    remember counter = synchronization.new_lock(0)
+    remember thread_handle = clone(counter)
+    remember main_handle = clone(counter)
+
+    attempt threads.start(taking giving add_many(thread_handle, 1000)) as worker
+    otherwise problem
+        show "could not start thread: " joined with problem.message
+        give back
+    end
+
+    add_many(main_handle, 1000)
+    threads.join(worker)
+
+    remember final_count = synchronization.with_lock(counter, taking value as changing whole number giving value)
+    show final_count
+end

@@ -1,0 +1,41 @@
+# Filesystem operations return results rather than throwing. This program writes,
+# reads, appends to, reads again, and removes a file in the working directory.
+use module filesystem
+
+define main giving nothing
+    remember path as text = "sushi_filesystem_example.txt"
+
+    attempt filesystem.write_text(path, "first line\nsecond line\n")
+    otherwise problem
+        show "write failed: " joined with problem.message
+        give back
+    end
+
+    attempt filesystem.read_text(path) as content
+    otherwise problem
+        show "read failed: " joined with problem.message
+        give back
+    end
+    show content
+    show filesystem.file_exists(path)
+
+    attempt filesystem.append_text(path, "third line\n")
+    otherwise problem
+        show "append failed: " joined with problem.message
+        give back
+    end
+
+    attempt filesystem.read_text(path) as updated
+    otherwise problem
+        show "second read failed: " joined with problem.message
+        give back
+    end
+    show updated
+
+    attempt filesystem.remove_file(path)
+    otherwise problem
+        show "remove failed: " joined with problem.message
+        give back
+    end
+    show filesystem.file_exists(path)
+end

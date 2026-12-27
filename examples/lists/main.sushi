@@ -1,0 +1,33 @@
+# Lists are growable, owned sequences. Indexing `xs[i]` checks bounds and traps
+# when out of range; get returns an option instead.
+define main giving nothing
+    remember names as list of text = new_list()
+    names.push("Ada")
+    names.push("Grace")
+    names.insert_at(1, "Linus")
+
+    show names.length()
+    repeat for each name in names
+        show name
+    end
+
+    remember removed = names.remove_at(0)
+    show "removed " joined with removed
+
+    remember last = names.pop()
+    inspect last
+    case some(value)
+        show "popped " joined with value
+    case none
+        show "list was empty"
+    end
+
+    inspect names.get(0)
+    case some(value)
+        show "first now " joined with value
+    case none
+        show "no names left"
+    end
+
+    show names.is_empty()
+end

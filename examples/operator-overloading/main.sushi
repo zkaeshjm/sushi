@@ -1,0 +1,42 @@
+# Word operators desugar to contract methods for user-defined types.
+define structure Vector2
+    x is decimal
+    y is decimal
+end
+
+implement Addable for Vector2
+    define add with other as borrowed Self giving Self
+        give back Vector2(x = this.x plus other.x, y = this.y plus other.y)
+    end
+end
+
+implement Equal for Vector2
+    define equals with other as borrowed Self giving truth
+        give back this.x is equal to other.x and this.y is equal to other.y
+    end
+end
+
+implement Displayable for Vector2
+    define to_text giving text
+        remember x_text = convert this.x to text
+        remember y_text = convert this.y to text
+        give back "(" joined with x_text joined with ", " joined with y_text joined with ")"
+    end
+end
+
+define main giving nothing
+    remember first = Vector2(x = 1.5, y = 2.0)
+    remember second = Vector2(x = 0.5, y = 3.0)
+    remember sum = first plus second
+    show sum
+
+    when first is equal to Vector2(x = 1.5, y = 2.0)
+        show "equal"
+    otherwise
+        show "different"
+    end
+
+    when sum is not equal to first
+        show "sum differs from first"
+    end
+end

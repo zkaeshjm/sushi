@@ -1,0 +1,21 @@
+define showcase with
+    a as whole number and
+    b as natural number and
+    c as small whole number and
+    d as byte and
+    e as decimal and
+    f as truth and
+    g as text and
+    h as nothing and
+    i as borrowed text and
+    j as changing list of byte and
+    k as shared map from text to whole number and
+    l as option of result of whole number or text and
+    m as array of Pair of A, B with SIZE plus 1 and
+    n as box of function from (whole number, borrowed text) to truth and
+    o as raw pointer to byte and
+    p as Self and
+    q as geometry.Shape
+giving result of array of byte with 16 or nothing
+    give back success([1, 2])
+end

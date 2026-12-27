@@ -1,0 +1,28 @@
+# Values allocated in a scratch region are dropped and freed together at `end`.
+# Copy results may leave the region; heap-owning values may not escape.
+define sum_of_squares with limit as natural number giving whole number
+    remember total as whole number = 0
+    within scratch region
+        remember scratch_numbers as list of whole number = new_list()
+        remember index as natural number = 0
+
+        repeat while index is less than limit
+            scratch_numbers.push(convert index to whole number)
+            set index to index plus 1
+        end
+
+        repeat for each changing value in scratch_numbers
+            set value to value multiplied by value
+        end
+
+        repeat for each value in scratch_numbers
+            set total to total plus value
+        end
+    end
+    give back total
+end
+
+define main giving nothing
+    show sum_of_squares(10)
+    show sum_of_squares(0)
+end

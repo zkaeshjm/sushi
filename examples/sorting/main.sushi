@@ -1,0 +1,28 @@
+# Insertion sort over a list of whole numbers. Lists are indexed with checked
+# brackets, and a `changing list` parameter lets the function update in place.
+define sort with values as changing list of whole number giving nothing
+    remember index as natural number = 1
+    repeat while index is less than values.length()
+        remember current = values[index]
+        remember position as natural number = index
+
+        repeat while position is greater than 0
+            when values[position minus 1] is at most current
+                stop repeating
+            end
+            set values[position] to values[position minus 1]
+            set position to position minus 1
+        end
+
+        set values[position] to current
+        set index to index plus 1
+    end
+end
+
+define main giving nothing
+    remember numbers as list of whole number = [5, 2, 9, 1, 5, 6]
+    sort(numbers)
+    repeat for each number in numbers
+        show number
+    end
+end

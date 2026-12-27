@@ -1,0 +1,28 @@
+# A structure groups named fields. Construction uses named arguments; methods
+# are provided by contract implementations.
+define structure Student
+    name is text
+    age is whole number
+    grade is decimal
+end
+
+implement Displayable for Student
+    define to_text giving text
+        remember age_text = convert this.age to text
+        remember grade_text = convert this.grade to text
+        give back this.name joined with " (age " joined with age_text joined with ", grade " joined with grade_text joined with ")"
+    end
+end
+
+define main giving nothing
+    remember student = Student(name = "Saad", age = 20, grade = 3.75)
+    remember other = Student(name = "Sara", age = 22, grade = 3.9)
+
+    show student
+    show student.name
+    show student.age
+
+    set student.age to student.age plus 1
+    show student
+    show other.name
+end

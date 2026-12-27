@@ -1,0 +1,10 @@
+# `external` declares a C ABI symbol. Calling it is only allowed inside unsafe,
+# and FFI-safe types are limited to scalars and raw pointers in v0.1.
+external "abs" function c_abs with value as small whole number giving small whole number
+
+define main giving nothing
+    unsafe
+        remember answer = c_abs(minus 42)
+        show answer
+    end
+end

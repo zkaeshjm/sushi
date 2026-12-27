@@ -1,0 +1,34 @@
+# Generic functions and structures are checked once and monomorphized per
+# concrete type; contract bounds restrict which type arguments are accepted.
+define structure Pair of First, Second
+    first is First
+    second is Second
+end
+
+define identity of T with value as T giving T
+    give back value
+end
+
+define swap_pair of A, B with pair as Pair of A, B giving Pair of B, A
+    give back Pair(first = pair.second, second = pair.first)
+end
+
+define describe of T following Displayable with value as borrowed T giving text
+    give back "value = " joined with value.to_text()
+end
+
+define main giving nothing
+    remember number = identity(42)
+    show number
+
+    remember pair as Pair of whole number, text = Pair(first = 7, second = "seven")
+    show pair.first
+    show pair.second
+
+    remember swapped = swap_pair(pair)
+    show swapped.first
+    show swapped.second
+
+    show describe("sushi")
+    show describe(2026)
+end

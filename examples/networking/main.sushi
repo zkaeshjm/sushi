@@ -1,0 +1,45 @@
+# A minimal TCP exchange on the loopback interface. The listener binds an
+# ephemeral port; the client connects, sends text and closes, which lets the
+# server's read_to_end finish.
+use module networking
+
+define main giving nothing
+    attempt networking.listen(0) as opened_listener
+    otherwise problem
+        show "listen failed: " joined with problem.message
+        give back
+    end
+    remember listener = opened_listener
+    remember port = listener.local_port()
+
+    attempt networking.connect("127.0.0.1", port) as connected_client
+    otherwise problem
+        show "connect failed: " joined with problem.message
+        give back
+    end
+    remember client = connected_client
+
+    attempt listener.accept() as accepted_server
+    otherwise problem
+        show "accept failed: " joined with problem.message
+        give back
+    end
+    remember server = accepted_server
+
+    attempt client.send_all("hello over tcp\n")
+    otherwise problem
+        show "send failed: " joined with problem.message
+        give back
+    end
+    client.close()
+
+    attempt server.read_to_end() as incoming
+    otherwise problem
+        show "read failed: " joined with problem.message
+        give back
+    end
+    show incoming
+
+    server.close()
+    listener.close()
+end

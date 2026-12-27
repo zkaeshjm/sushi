@@ -1,0 +1,18 @@
+# `share` creates an immutable reference-counted value. Cloning the handle shares
+# the same data; safe code can only read through a shared handle.
+define main giving nothing
+    remember settings as list of text = ["fast", "safe", "deterministic"]
+    remember shared_settings = share(settings)
+    remember second_handle = clone(shared_settings)
+
+    show shared_settings.length()
+    show shared_settings.is_empty()
+    show second_handle.length()
+
+    inspect shared_settings.get(0)
+    case some(setting)
+        show setting
+    case none
+        show "no settings"
+    end
+end

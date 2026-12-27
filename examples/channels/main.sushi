@@ -1,0 +1,47 @@
+# Channels carry Sendable values from clonable senders to a single receiver.
+# Dropping every sender closes the channel, so receive eventually returns none.
+use module channels
+use module threads
+
+define produce with sender as channels.ChannelSender of whole number and first as whole number and last as whole number giving nothing
+    repeat for each n from first to last
+        remember sent = sender.send(n)
+        when not sent
+            give back
+        end
+    end
+end
+
+define main giving nothing
+    remember pair as channels.ChannelPair of whole number = channels.new_channel()
+    remember sender = pair.sender
+    remember second_sender = clone(sender)
+    remember receiver = pair.receiver
+
+    attempt threads.start(taking giving produce(sender, 1, 5)) as worker_one
+    otherwise problem
+        show "could not start first producer: " joined with problem.message
+        give back
+    end
+    attempt threads.start(taking giving produce(second_sender, 10, 14)) as worker_two
+    otherwise problem
+        show "could not start second producer: " joined with problem.message
+        threads.join(worker_one)
+        give back
+    end
+
+    remember total as whole number = 0
+    remember receiving = true
+    repeat while receiving
+        inspect receiver.receive()
+        case some(value)
+            set total to total plus value
+        case none
+            set receiving to false
+        end
+    end
+
+    threads.join(worker_one)
+    threads.join(worker_two)
+    show total
+end

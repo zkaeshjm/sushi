@@ -1,0 +1,40 @@
+# Recoverable failures travel as result values. An `attempt` handler that falls
+# through leaves its success binding unusable; a handler that returns, stops or
+# continues lets the compiler keep using the binding.
+use module mathematics
+
+define divide with a as whole number and b as whole number giving result of whole number or Problem
+    when b is equal to 0
+        give back failure(Problem(message = "cannot divide by zero"))
+    end
+    give back success(a divided by b)
+end
+
+define compute with input as borrowed text giving result of whole number or Problem
+    attempt mathematics.parse_whole_number(input) as divisor
+    otherwise problem
+        give back failure(Problem(message = "bad divisor: " joined with problem.message))
+    end
+
+    attempt divide(100, divisor) as quotient
+    otherwise problem
+        give back failure(Problem(message = "division failed: " joined with problem.message))
+    end
+
+    give back success(quotient)
+end
+
+define show_outcome with outcome as borrowed result of whole number or Problem giving nothing
+    inspect outcome
+    case success(value)
+        show value
+    case failure(problem)
+        show "error: " joined with problem.message
+    end
+end
+
+define main giving nothing
+    show_outcome(compute("4"))
+    show_outcome(compute("0"))
+    show_outcome(compute("not a number"))
+end

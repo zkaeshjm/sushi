@@ -1,0 +1,49 @@
+# Contracts declare behavior; implementations provide it for concrete types.
+# Generic code can then require one or more contracts as bounds.
+define contract Named
+    define name giving text
+end
+
+define contract Aged
+    define age giving whole number
+end
+
+define structure Person
+    full_name is text
+    years is whole number
+end
+
+define structure City
+    title is text
+end
+
+implement Named for Person
+    define name giving text
+        give back clone(this.full_name)
+    end
+end
+
+implement Aged for Person
+    define age giving whole number
+        give back this.years
+    end
+end
+
+implement Named for City
+    define name giving text
+        give back clone(this.title)
+    end
+end
+
+define greet of T following Named with value as borrowed T giving text
+    give back "Hello, " joined with value.name()
+end
+
+define main giving nothing
+    remember person = Person(full_name = "Ada Lovelace", years = 36)
+    show greet(person)
+    show person.age()
+
+    remember city = City(title = "London")
+    show greet(city)
+end

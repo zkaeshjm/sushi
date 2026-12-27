@@ -1,0 +1,23 @@
+# OS thread work is a closure taking no arguments. Captures are moved/copied into
+# the closure and must be Sendable; the result must be Sendable too.
+use module threads
+
+define compute with seed as whole number giving whole number
+    remember state = seed
+    repeat for each n from 1 to 1000
+        set state to (state multiplied by 31 plus n) modulo 1000003
+    end
+    give back state
+end
+
+define main giving nothing
+    remember base as whole number = 7
+
+    attempt threads.start(taking giving compute(base)) as handle
+    otherwise problem
+        show "could not start thread: " joined with problem.message
+        give back
+    end
+
+    show threads.join(handle)
+end

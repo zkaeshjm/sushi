@@ -1,0 +1,26 @@
+# Range loops are inclusive; repeat while checks its condition before each
+# iteration; stop repeating and continue repeating affect the nearest loop.
+define main giving nothing
+    repeat for each number from 1 to 5
+        show number
+    end
+
+    remember countdown as whole number = 3
+    repeat while countdown is greater than 0
+        show countdown
+        set countdown to countdown minus 1
+    end
+
+    # Sum 1..10, skipping 6 and stopping after 8 (so 7 and 8 are included).
+    remember total as whole number = 0
+    repeat for each n from 1 to 10
+        when n is equal to 6
+            continue repeating
+        end
+        when n is greater than 8
+            stop repeating
+        end
+        set total to total plus n
+    end
+    show total
+end

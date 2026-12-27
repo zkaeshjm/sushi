@@ -1,0 +1,24 @@
+# A module is one file. Public declarations are visible to importers; everything
+# else is private to this module.
+public define structure Rectangle
+    width is decimal
+    height is decimal
+end
+
+define perimeter with rectangle as borrowed Rectangle giving decimal
+    give back 2.0 multiplied by (rectangle.width plus rectangle.height)
+end
+
+public define area with rectangle as borrowed Rectangle giving decimal
+    give back rectangle.width multiplied by rectangle.height
+end
+
+public define unit_square giving Rectangle
+    give back Rectangle(width = 1.0, height = 1.0)
+end
+
+public define describe with rectangle as borrowed Rectangle giving text
+    remember area_text = convert area(rectangle) to text
+    remember perimeter_text = convert perimeter(rectangle) to text
+    give back "area " joined with area_text joined with ", perimeter " joined with perimeter_text
+end

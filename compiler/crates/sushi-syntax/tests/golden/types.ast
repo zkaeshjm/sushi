@@ -1,0 +1,1178 @@
+Module {
+    id: NodeId(
+        0,
+    ),
+    span: Span {
+        file: FileId(
+            0,
+        ),
+        start: 0,
+        end: 654,
+    },
+    declarations: [
+        Declaration {
+            id: NodeId(
+                1,
+            ),
+            span: Span {
+                file: FileId(
+                    0,
+                ),
+                start: 0,
+                end: 653,
+            },
+            docs: [],
+            visibility: None,
+            kind: Function(
+                FunctionDeclaration {
+                    name: Identifier {
+                        id: NodeId(
+                            2,
+                        ),
+                        span: Span {
+                            file: FileId(
+                                0,
+                            ),
+                            start: 7,
+                            end: 15,
+                        },
+                        name: "showcase",
+                    },
+                    generic_parameters: None,
+                    parameters: [
+                        Parameter {
+                            id: NodeId(
+                                3,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 25,
+                                end: 42,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    4,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 25,
+                                    end: 26,
+                                },
+                                name: "a",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    5,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 30,
+                                    end: 42,
+                                },
+                                kind: WholeNumber,
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                6,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 51,
+                                end: 70,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    7,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 51,
+                                    end: 52,
+                                },
+                                name: "b",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    8,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 56,
+                                    end: 70,
+                                },
+                                kind: NaturalNumber,
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                9,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 79,
+                                end: 102,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    10,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 79,
+                                    end: 80,
+                                },
+                                name: "c",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    11,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 84,
+                                    end: 102,
+                                },
+                                kind: SmallWholeNumber,
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                12,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 111,
+                                end: 120,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    13,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 111,
+                                    end: 112,
+                                },
+                                name: "d",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    14,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 116,
+                                    end: 120,
+                                },
+                                kind: Byte,
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                15,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 129,
+                                end: 141,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    16,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 129,
+                                    end: 130,
+                                },
+                                name: "e",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    17,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 134,
+                                    end: 141,
+                                },
+                                kind: Decimal,
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                18,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 150,
+                                end: 160,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    19,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 150,
+                                    end: 151,
+                                },
+                                name: "f",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    20,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 155,
+                                    end: 160,
+                                },
+                                kind: Truth,
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                21,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 169,
+                                end: 178,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    22,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 169,
+                                    end: 170,
+                                },
+                                name: "g",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    23,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 174,
+                                    end: 178,
+                                },
+                                kind: Text,
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                24,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 187,
+                                end: 199,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    25,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 187,
+                                    end: 188,
+                                },
+                                name: "h",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    26,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 192,
+                                    end: 199,
+                                },
+                                kind: Nothing,
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                27,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 208,
+                                end: 226,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    28,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 208,
+                                    end: 209,
+                                },
+                                name: "i",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    29,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 213,
+                                    end: 226,
+                                },
+                                kind: Borrowed(
+                                    Type {
+                                        id: NodeId(
+                                            30,
+                                        ),
+                                        span: Span {
+                                            file: FileId(
+                                                0,
+                                            ),
+                                            start: 222,
+                                            end: 226,
+                                        },
+                                        kind: Text,
+                                    },
+                                ),
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                31,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 235,
+                                end: 261,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    32,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 235,
+                                    end: 236,
+                                },
+                                name: "j",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    33,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 240,
+                                    end: 261,
+                                },
+                                kind: Changing(
+                                    Type {
+                                        id: NodeId(
+                                            34,
+                                        ),
+                                        span: Span {
+                                            file: FileId(
+                                                0,
+                                            ),
+                                            start: 249,
+                                            end: 261,
+                                        },
+                                        kind: List(
+                                            Type {
+                                                id: NodeId(
+                                                    35,
+                                                ),
+                                                span: Span {
+                                                    file: FileId(
+                                                        0,
+                                                    ),
+                                                    start: 257,
+                                                    end: 261,
+                                                },
+                                                kind: Byte,
+                                            },
+                                        ),
+                                    },
+                                ),
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                36,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 270,
+                                end: 311,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    37,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 270,
+                                    end: 271,
+                                },
+                                name: "k",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    38,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 275,
+                                    end: 311,
+                                },
+                                kind: Shared(
+                                    Type {
+                                        id: NodeId(
+                                            39,
+                                        ),
+                                        span: Span {
+                                            file: FileId(
+                                                0,
+                                            ),
+                                            start: 282,
+                                            end: 311,
+                                        },
+                                        kind: Map {
+                                            key: Type {
+                                                id: NodeId(
+                                                    40,
+                                                ),
+                                                span: Span {
+                                                    file: FileId(
+                                                        0,
+                                                    ),
+                                                    start: 291,
+                                                    end: 295,
+                                                },
+                                                kind: Text,
+                                            },
+                                            value: Type {
+                                                id: NodeId(
+                                                    41,
+                                                ),
+                                                span: Span {
+                                                    file: FileId(
+                                                        0,
+                                                    ),
+                                                    start: 299,
+                                                    end: 311,
+                                                },
+                                                kind: WholeNumber,
+                                            },
+                                        },
+                                    },
+                                ),
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                42,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 320,
+                                end: 365,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    43,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 320,
+                                    end: 321,
+                                },
+                                name: "l",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    44,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 325,
+                                    end: 365,
+                                },
+                                kind: Option(
+                                    Type {
+                                        id: NodeId(
+                                            45,
+                                        ),
+                                        span: Span {
+                                            file: FileId(
+                                                0,
+                                            ),
+                                            start: 335,
+                                            end: 365,
+                                        },
+                                        kind: Result {
+                                            success: Type {
+                                                id: NodeId(
+                                                    46,
+                                                ),
+                                                span: Span {
+                                                    file: FileId(
+                                                        0,
+                                                    ),
+                                                    start: 345,
+                                                    end: 357,
+                                                },
+                                                kind: WholeNumber,
+                                            },
+                                            failure: Type {
+                                                id: NodeId(
+                                                    47,
+                                                ),
+                                                span: Span {
+                                                    file: FileId(
+                                                        0,
+                                                    ),
+                                                    start: 361,
+                                                    end: 365,
+                                                },
+                                                kind: Text,
+                                            },
+                                        },
+                                    },
+                                ),
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                48,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 374,
+                                end: 417,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    49,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 374,
+                                    end: 375,
+                                },
+                                name: "m",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    50,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 379,
+                                    end: 417,
+                                },
+                                kind: Array {
+                                    element: Type {
+                                        id: NodeId(
+                                            51,
+                                        ),
+                                        span: Span {
+                                            file: FileId(
+                                                0,
+                                            ),
+                                            start: 388,
+                                            end: 400,
+                                        },
+                                        kind: Named {
+                                            name: QualifiedName {
+                                                id: NodeId(
+                                                    52,
+                                                ),
+                                                span: Span {
+                                                    file: FileId(
+                                                        0,
+                                                    ),
+                                                    start: 388,
+                                                    end: 392,
+                                                },
+                                                segments: [
+                                                    Identifier {
+                                                        id: NodeId(
+                                                            53,
+                                                        ),
+                                                        span: Span {
+                                                            file: FileId(
+                                                                0,
+                                                            ),
+                                                            start: 388,
+                                                            end: 392,
+                                                        },
+                                                        name: "Pair",
+                                                    },
+                                                ],
+                                            },
+                                            arguments: [
+                                                Type {
+                                                    id: NodeId(
+                                                        54,
+                                                    ),
+                                                    span: Span {
+                                                        file: FileId(
+                                                            0,
+                                                        ),
+                                                        start: 396,
+                                                        end: 397,
+                                                    },
+                                                    kind: Named {
+                                                        name: QualifiedName {
+                                                            id: NodeId(
+                                                                55,
+                                                            ),
+                                                            span: Span {
+                                                                file: FileId(
+                                                                    0,
+                                                                ),
+                                                                start: 396,
+                                                                end: 397,
+                                                            },
+                                                            segments: [
+                                                                Identifier {
+                                                                    id: NodeId(
+                                                                        56,
+                                                                    ),
+                                                                    span: Span {
+                                                                        file: FileId(
+                                                                            0,
+                                                                        ),
+                                                                        start: 396,
+                                                                        end: 397,
+                                                                    },
+                                                                    name: "A",
+                                                                },
+                                                            ],
+                                                        },
+                                                        arguments: [],
+                                                    },
+                                                },
+                                                Type {
+                                                    id: NodeId(
+                                                        57,
+                                                    ),
+                                                    span: Span {
+                                                        file: FileId(
+                                                            0,
+                                                        ),
+                                                        start: 399,
+                                                        end: 400,
+                                                    },
+                                                    kind: Named {
+                                                        name: QualifiedName {
+                                                            id: NodeId(
+                                                                58,
+                                                            ),
+                                                            span: Span {
+                                                                file: FileId(
+                                                                    0,
+                                                                ),
+                                                                start: 399,
+                                                                end: 400,
+                                                            },
+                                                            segments: [
+                                                                Identifier {
+                                                                    id: NodeId(
+                                                                        59,
+                                                                    ),
+                                                                    span: Span {
+                                                                        file: FileId(
+                                                                            0,
+                                                                        ),
+                                                                        start: 399,
+                                                                        end: 400,
+                                                                    },
+                                                                    name: "B",
+                                                                },
+                                                            ],
+                                                        },
+                                                        arguments: [],
+                                                    },
+                                                },
+                                            ],
+                                        },
+                                    },
+                                    length: DeferredExpression {
+                                        id: NodeId(
+                                            60,
+                                        ),
+                                        span: Span {
+                                            file: FileId(
+                                                0,
+                                            ),
+                                            start: 406,
+                                            end: 417,
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                61,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 426,
+                                end: 490,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    62,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 426,
+                                    end: 427,
+                                },
+                                name: "n",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    63,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 431,
+                                    end: 490,
+                                },
+                                kind: Boxed(
+                                    Type {
+                                        id: NodeId(
+                                            64,
+                                        ),
+                                        span: Span {
+                                            file: FileId(
+                                                0,
+                                            ),
+                                            start: 438,
+                                            end: 490,
+                                        },
+                                        kind: Function {
+                                            parameters: [
+                                                Type {
+                                                    id: NodeId(
+                                                        65,
+                                                    ),
+                                                    span: Span {
+                                                        file: FileId(
+                                                            0,
+                                                        ),
+                                                        start: 453,
+                                                        end: 465,
+                                                    },
+                                                    kind: WholeNumber,
+                                                },
+                                                Type {
+                                                    id: NodeId(
+                                                        66,
+                                                    ),
+                                                    span: Span {
+                                                        file: FileId(
+                                                            0,
+                                                        ),
+                                                        start: 467,
+                                                        end: 480,
+                                                    },
+                                                    kind: Borrowed(
+                                                        Type {
+                                                            id: NodeId(
+                                                                67,
+                                                            ),
+                                                            span: Span {
+                                                                file: FileId(
+                                                                    0,
+                                                                ),
+                                                                start: 476,
+                                                                end: 480,
+                                                            },
+                                                            kind: Text,
+                                                        },
+                                                    ),
+                                                },
+                                            ],
+                                            result: Type {
+                                                id: NodeId(
+                                                    68,
+                                                ),
+                                                span: Span {
+                                                    file: FileId(
+                                                        0,
+                                                    ),
+                                                    start: 485,
+                                                    end: 490,
+                                                },
+                                                kind: Truth,
+                                            },
+                                        },
+                                    },
+                                ),
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                69,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 499,
+                                end: 523,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    70,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 499,
+                                    end: 500,
+                                },
+                                name: "o",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    71,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 504,
+                                    end: 523,
+                                },
+                                kind: RawPointer(
+                                    Type {
+                                        id: NodeId(
+                                            72,
+                                        ),
+                                        span: Span {
+                                            file: FileId(
+                                                0,
+                                            ),
+                                            start: 519,
+                                            end: 523,
+                                        },
+                                        kind: Byte,
+                                    },
+                                ),
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                73,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 532,
+                                end: 541,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    74,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 532,
+                                    end: 533,
+                                },
+                                name: "p",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    75,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 537,
+                                    end: 541,
+                                },
+                                kind: SelfType,
+                            },
+                        },
+                        Parameter {
+                            id: NodeId(
+                                76,
+                            ),
+                            span: Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 550,
+                                end: 569,
+                            },
+                            name: Identifier {
+                                id: NodeId(
+                                    77,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 550,
+                                    end: 551,
+                                },
+                                name: "q",
+                            },
+                            ty: Type {
+                                id: NodeId(
+                                    78,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 555,
+                                    end: 569,
+                                },
+                                kind: Named {
+                                    name: QualifiedName {
+                                        id: NodeId(
+                                            79,
+                                        ),
+                                        span: Span {
+                                            file: FileId(
+                                                0,
+                                            ),
+                                            start: 555,
+                                            end: 569,
+                                        },
+                                        segments: [
+                                            Identifier {
+                                                id: NodeId(
+                                                    80,
+                                                ),
+                                                span: Span {
+                                                    file: FileId(
+                                                        0,
+                                                    ),
+                                                    start: 555,
+                                                    end: 563,
+                                                },
+                                                name: "geometry",
+                                            },
+                                            Identifier {
+                                                id: NodeId(
+                                                    81,
+                                                ),
+                                                span: Span {
+                                                    file: FileId(
+                                                        0,
+                                                    ),
+                                                    start: 564,
+                                                    end: 569,
+                                                },
+                                                name: "Shape",
+                                            },
+                                        ],
+                                    },
+                                    arguments: [],
+                                },
+                            },
+                        },
+                    ],
+                    result: Type {
+                        id: NodeId(
+                            82,
+                        ),
+                        span: Span {
+                            file: FileId(
+                                0,
+                            ),
+                            start: 577,
+                            end: 619,
+                        },
+                        kind: Result {
+                            success: Type {
+                                id: NodeId(
+                                    83,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 587,
+                                    end: 608,
+                                },
+                                kind: Array {
+                                    element: Type {
+                                        id: NodeId(
+                                            84,
+                                        ),
+                                        span: Span {
+                                            file: FileId(
+                                                0,
+                                            ),
+                                            start: 596,
+                                            end: 600,
+                                        },
+                                        kind: Byte,
+                                    },
+                                    length: DeferredExpression {
+                                        id: NodeId(
+                                            85,
+                                        ),
+                                        span: Span {
+                                            file: FileId(
+                                                0,
+                                            ),
+                                            start: 606,
+                                            end: 608,
+                                        },
+                                    },
+                                },
+                            },
+                            failure: Type {
+                                id: NodeId(
+                                    86,
+                                ),
+                                span: Span {
+                                    file: FileId(
+                                        0,
+                                    ),
+                                    start: 612,
+                                    end: 619,
+                                },
+                                kind: Nothing,
+                            },
+                        },
+                    },
+                    body: Block {
+                        id: NodeId(
+                            87,
+                        ),
+                        span: Span {
+                            file: FileId(
+                                0,
+                            ),
+                            start: 624,
+                            end: 653,
+                        },
+                        content_span: Span {
+                            file: FileId(
+                                0,
+                            ),
+                            start: 624,
+                            end: 650,
+                        },
+                        end_span: Some(
+                            Span {
+                                file: FileId(
+                                    0,
+                                ),
+                                start: 650,
+                                end: 653,
+                            },
+                        ),
+                    },
+                },
+            ),
+        },
+    ],
+}

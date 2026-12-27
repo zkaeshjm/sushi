@@ -1,0 +1,40 @@
+# Recursion by value is rejected, so a recursive choice stores its children
+# behind box. `unbox` moves a child out; a pattern `box(child)` can also open it.
+define choice Tree
+    case leaf
+    case node with value as whole number and low as box of Tree and high as box of Tree
+end
+
+define insert with tree as Tree and value as whole number giving Tree
+    inspect moving tree
+    case Tree.leaf
+        give back Tree.node(value, box(Tree.leaf), box(Tree.leaf))
+    case Tree.node(existing, low, high)
+        when value is less than existing
+            give back Tree.node(existing, box(insert(unbox(low), value)), high)
+        otherwise when value is greater than existing
+            give back Tree.node(existing, low, box(insert(unbox(high), value)))
+        otherwise
+            give back Tree.node(existing, low, high)
+        end
+    end
+end
+
+define total with tree as borrowed Tree giving whole number
+    inspect tree
+    case Tree.leaf
+        give back 0
+    case Tree.node(value, low, high)
+        give back value plus total(low) plus total(high)
+    end
+end
+
+define main giving nothing
+    remember tree as Tree = Tree.leaf
+    set tree to insert(tree, 5)
+    set tree to insert(tree, 3)
+    set tree to insert(tree, 8)
+    set tree to insert(tree, 4)
+    set tree to insert(tree, 3)
+    show total(tree)
+end

@@ -1,0 +1,23 @@
+# Closures capture by value. Copy captures are copied; non-Copy captures are
+# moved into the closure and are read-only inside it.
+define apply_twice with action as function from (whole number) to whole number and input as whole number giving whole number
+    remember once = action(input)
+    give back action(once)
+end
+
+define main giving nothing
+    remember factor as whole number = 3
+    remember scale as function from (whole number) to whole number = taking value as whole number giving value multiplied by factor
+    show scale(5)
+
+    remember prefix as text = "Result: "
+    remember announce as function from (whole number) to text = taking value as whole number
+        give back prefix joined with convert value to text
+    end
+    show announce(10)
+    show announce(20)
+
+    remember base as whole number = 4
+    remember add_base as function from (whole number) to whole number = taking value as whole number giving value plus base
+    show apply_twice(add_base, 10)
+end

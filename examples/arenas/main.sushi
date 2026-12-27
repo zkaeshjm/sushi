@@ -1,0 +1,65 @@
+# Arenas own values and hand out Copy handles carrying a slot index and
+# generation. A removed handle becomes stale: get returns none and with_value
+# returns false instead of touching reused storage.
+use module arenas
+
+define structure Node
+    label is text
+    next is option of arenas.Handle of Node
+end
+
+define main giving nothing
+    remember nodes as arenas.Arena of Node = arenas.new_arena()
+    remember first = arenas.add(nodes, Node(label = "first", next = none))
+    remember second = arenas.add(nodes, Node(label = "second", next = none))
+
+    remember linked = arenas.with_value(nodes, first, taking node as changing Node
+        set node.next to some(second)
+    end)
+    show linked
+
+    inspect arenas.get(nodes, first)
+    case some(node)
+        show "first node: " joined with node.label
+        inspect node.next
+        case some(next_handle)
+            inspect arenas.get(nodes, next_handle)
+            case some(next_node)
+                show "next node: " joined with next_node.label
+            case none
+                show "next handle is stale"
+            end
+        case none
+            show "no next node"
+        end
+    case none
+        show "first handle is stale"
+    end
+
+    remember removed = arenas.remove(nodes, first)
+    inspect removed
+    case some(node)
+        show "removed " joined with node.label
+    case none
+        show "nothing to remove"
+    end
+
+    remember relinked = arenas.with_value(nodes, first, taking node as changing Node
+        set node.label to "should not happen"
+    end)
+    show relinked
+
+    inspect arenas.get(nodes, first)
+    case some(node)
+        show node.label
+    case none
+        show "first handle is now stale"
+    end
+
+    inspect arenas.get(nodes, second)
+    case some(node)
+        show "second still live: " joined with node.label
+    case none
+        show "second unexpectedly stale"
+    end
+end

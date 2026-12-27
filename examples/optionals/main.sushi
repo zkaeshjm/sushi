@@ -1,0 +1,45 @@
+# option of T represents absence explicitly: some(value) or none.
+define find_index with items as borrowed list of whole number and target as whole number giving option of natural number
+    remember index as natural number = 0
+    repeat while index is less than items.length()
+        when items[index] is equal to target
+            give back some(index)
+        end
+        set index to index plus 1
+    end
+    give back none
+end
+
+define main giving nothing
+    remember numbers as list of whole number = [10, 20, 30, 20]
+
+    inspect find_index(numbers, 20)
+    case some(position)
+        show "found at index " joined with convert position to text
+    case none
+        show "not found"
+    end
+
+    inspect find_index(numbers, 99)
+    case some(position)
+        show "found at index " joined with convert position to text
+    case none
+        show "not found"
+    end
+
+    remember present as option of whole number = some(5)
+    remember missing as option of whole number = none
+    inspect present
+    case some(value)
+        show "present:"
+        show value
+    case none
+        show "absent"
+    end
+    inspect missing
+    case some(value)
+        show value
+    case none
+        show "missing as expected"
+    end
+end

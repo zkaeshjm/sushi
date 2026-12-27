@@ -1,0 +1,42 @@
+# Maps associate Hashable keys with values. They are not iterable in v0.1, so
+# programs look values up by key and track sizes with length.
+define main giving nothing
+    remember counts as map from text to whole number = new_map()
+    remember words as list of text = ["sushi", "is", "readable", "sushi", "is", "sushi"]
+
+    repeat for each word in moving words
+        remember next as whole number = 1
+        inspect counts.get(word)
+        case some(count)
+            set next to count plus 1
+        case none
+            # First occurrence: keep next at 1.
+        end
+        inspect counts.insert(word, next)
+        case some(replaced)
+            show replaced
+        case none
+            # A new key was inserted.
+        end
+    end
+
+    show counts.length()
+    inspect counts.get("sushi")
+    case some(count)
+        show "sushi appears " joined with convert count to text joined with " times"
+    case none
+        show "sushi missing"
+    end
+
+    inspect counts.remove("is")
+    case some(count)
+        show "removed count " joined with convert count to text
+    case none
+        show "no count to remove"
+    end
+    show counts.contains("sushi")
+
+    remember stock as map from text to whole number = ["apples" : 4, "pears" : 2]
+    show stock.length()
+    show stock.contains("pears")
+end

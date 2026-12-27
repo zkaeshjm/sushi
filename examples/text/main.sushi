@@ -1,0 +1,32 @@
+# Text is owned, immutable UTF-8. The `strings` module provides inspection and
+# transformation functions; text itself is not indexable with brackets.
+use module strings
+
+define main giving nothing
+    remember sentence = "  Sushi makes systems programming readable.  "
+    remember trimmed = strings.trimmed(sentence)
+
+    show trimmed
+    show strings.length_in_characters(trimmed)
+    show strings.length_in_bytes(trimmed)
+    show strings.to_uppercase(trimmed)
+    show strings.to_lowercase(trimmed)
+    show strings.contains(trimmed, "systems")
+    show strings.starts_with(trimmed, "Sushi")
+    show strings.ends_with(trimmed, "readable.")
+
+    remember replaced = strings.replace_all(trimmed, "readable", "clear")
+    show replaced
+
+    remember words = strings.split_by(trimmed, " ")
+    show words.length()
+    repeat for each word in words
+        show word
+    end
+
+    remember letters = strings.characters("sushi")
+    show letters.length()
+    repeat for each letter in letters
+        show letter
+    end
+end

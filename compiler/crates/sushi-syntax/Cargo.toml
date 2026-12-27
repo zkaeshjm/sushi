@@ -1,0 +1,15 @@
+[package]
+name = "sushi-syntax"
+description = "Lexer, tokens, AST and parser for the Sushi compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+sushi-source.workspace = true
+sushi-diagnostics.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+# Local variables: remember introduces a mutable binding; its type may be
+# written explicitly or inferred from the initializer.
+define main giving nothing
+    remember age as whole number = 20
+    remember name as text = "Saad"
+    remember height as decimal = 1.75
+    remember is_student as truth = true
+
+    show name
+    show age
+    show height
+    show is_student
+
+    set age to age plus 1
+    show age
+end

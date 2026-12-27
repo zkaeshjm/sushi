@@ -1,0 +1,30 @@
+# Functions that can fail return result of T or Problem. Callers either handle
+# the result explicitly or propagate the failure with `attempt`.
+use module mathematics
+
+define parse_positive with input as borrowed text giving result of whole number or Problem
+    attempt mathematics.parse_whole_number(input) as value
+    otherwise problem
+        give back failure(problem)
+    end
+
+    when value is less than 0
+        give back failure(Problem(message = "value must not be negative"))
+    end
+    give back success(value)
+end
+
+define show_result with value as borrowed result of whole number or Problem giving nothing
+    inspect value
+    case success(number)
+        show "ok: " joined with convert number to text
+    case failure(problem)
+        show "failed: " joined with problem.message
+    end
+end
+
+define main giving nothing
+    show_result(parse_positive("42"))
+    show_result(parse_positive("-7"))
+    show_result(parse_positive("not a number"))
+end

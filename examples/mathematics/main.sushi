@@ -1,0 +1,34 @@
+# The mathematics module provides numeric helpers, fallible parsers, and checked
+# integer arithmetic. Fallible operations return result; lookups return option.
+use module mathematics
+
+define main giving nothing
+    show mathematics.absolute_whole(minus 5)
+    show mathematics.absolute_decimal(minus 3.5)
+    show mathematics.minimum_whole(4, 9)
+    show mathematics.maximum_whole(4, 9)
+    show mathematics.square_root(2.0)
+    show mathematics.power(2.0, 10)
+    show mathematics.floor_decimal(2.9)
+    show mathematics.ceil_decimal(2.1)
+    show mathematics.round_decimal(2.5)
+
+    attempt mathematics.parse_whole_number("1_000") as parsed
+    otherwise problem
+        show "parse failed: " joined with problem.message
+        give back
+    end
+    show parsed
+
+    attempt mathematics.parse_natural_number("-1") as invalid
+    otherwise problem
+        show "expected failure: " joined with problem.message
+    end
+
+    inspect mathematics.checked_add_whole(9223372036854775807, 1)
+    case some(sum)
+        show sum
+    case none
+        show "overflow detected"
+    end
+end

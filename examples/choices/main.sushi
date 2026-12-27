@@ -1,0 +1,38 @@
+# Choices are nominal tagged unions. `inspect` must cover every case.
+define choice Shape
+    case circle with radius as decimal
+    case rectangle with width as decimal and height as decimal
+    case point
+end
+
+define area with shape as borrowed Shape giving decimal
+    inspect shape
+    case Shape.circle(radius)
+        give back 3.141592653589793 multiplied by radius multiplied by radius
+    case Shape.rectangle(width, height)
+        give back width multiplied by height
+    case Shape.point
+        give back 0.0
+    end
+end
+
+define main giving nothing
+    remember shapes as list of Shape = [
+        Shape.circle(2.0),
+        Shape.rectangle(3.0, 4.0),
+        Shape.point
+    ]
+
+    repeat for each shape in shapes
+        inspect shape
+        case Shape.circle(radius)
+            show "circle radius " joined with convert radius to text
+            show area(shape)
+        case Shape.rectangle(width, height)
+            show "rectangle " joined with convert width to text joined with " by " joined with convert height to text
+            show area(shape)
+        case Shape.point
+            show "point"
+        end
+    end
+end
