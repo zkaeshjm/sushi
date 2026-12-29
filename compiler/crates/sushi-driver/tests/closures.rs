@@ -146,23 +146,15 @@ end
 }
 
 #[test]
+#[ignore = "requires LLVM 18 llc; run with --ignored when the toolchain is available"]
 fn copy_closure_runs_natively_when_llc18_is_available() {
-    let llc_available = std::env::var("SUSHI_LLC")
-        .map(|path| PathBuf::from(path).is_file())
-        .unwrap_or(false)
-        || PathBuf::from("/usr/bin/llc").is_file()
-        || PathBuf::from("/usr/lib/llvm-18/bin/llc").is_file()
-        || PathBuf::from("/tmp/opencode/llvmroot/usr/lib/llvm-18/bin/llc").is_file();
-    if !llc_available {
-        eprintln!("skipping native closure test: LLVM 18 llc not found");
-        return;
-    }
-
     let source = "\
 define main giving nothing
     remember factor as whole number = 2
-    remember callback = taking value as whole number giving value multiplied by factor
+    remember offset as whole number = 1
+    remember callback = taking value as whole number giving value multiplied by factor plus offset
     show callback(3)
+    show callback(4)
 end
 ";
     let input = write_source("copy_closure_native", source);
@@ -171,5 +163,60 @@ end
     assert!(result.llvm_ir.contains("extractvalue { ptr, ptr }"));
     let output = Command::new(&output).output().expect("run native closure");
     assert!(output.status.success(), "{:?}", output.stderr);
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "6\n");
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "7\n9\n");
+}
+
+#[test]
+fn owned_capture_cleanup_uses_per_field_glue() {
+    let source = "\
+define structure Tracked
+    number is whole number
+end
+implement Cleanup for Tracked
+    define clean_up with changing this giving nothing
+        show this.number
+    end
+end
+define main giving nothing
+    remember tracked = Tracked(number = 9)
+    remember other = Tracked(number = 10)
+    remember callback = taking giving tracked.number plus other.number
+    show callback()
+end
+";
+    let input = write_source("owned_capture_cleanup", source);
+    let ir = sushi_driver::emit_llvm_ir(&input).expect("LLVM closure cleanup emission");
+    let drop_helper_count = ir.matches("closure__env__drop").count();
+    assert_eq!(
+        drop_helper_count, 4,
+        "expected two per-field helpers and two calls: {ir}"
+    );
+    assert!(
+        ir.contains("call void @__s") && ir.contains("clean__up"),
+        "capture cleanup must call the existing Cleanup implementation: {ir}"
+    );
+}
+
+#[test]
+fn moving_non_copy_capture_out_of_closure_is_rejected() {
+    let source = "\
+define structure Tracked
+    number is whole number
+end
+implement Cleanup for Tracked
+    define clean_up with changing this giving nothing
+        show this.number
+    end
+end
+define main giving nothing
+    remember tracked = Tracked(number = 9)
+    remember callback = taking giving tracked
+end
+";
+    let input = write_source("capture_move_out", source);
+    let error = sushi_driver::emit_llvm_ir(&input).expect_err("capture move-out is unsupported");
+    assert!(
+        error.contains("moving non-Copy capture `tracked` out of a closure"),
+        "{error}"
+    );
 }

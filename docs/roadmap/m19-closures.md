@@ -1,7 +1,8 @@
 # M19 Closure Implementation Roadmap
 
-**Architecture gate:** M19.1–M19.5 complete. LLVM closure lowering is implemented
-for the supported non-escaping subset; escape/lifetime analysis remains M19.6.
+**Architecture gate:** M19.1–M19.4 complete; M19.5 partial. LLVM closure lowering
+and cleanup emission exist for a subset, but native execution and exact-once
+destruction are not yet verified. M19.6 has not started.
 
 ## M19.1 — Closure Semantics and Environment Architecture
 
@@ -91,7 +92,7 @@ No LLVM closure lowering or runtime environment allocation is part of this gate.
 
 ## M19.5 — Native LLVM Closure Lowering
 
-**Status: COMPLETE (supported non-escaping subset)**
+**Status: PARTIAL (LLVM emission only; native execution and destruction guarantees unverified)**
 
 **Scope:**
 
@@ -114,6 +115,16 @@ No LLVM closure lowering or runtime environment allocation is part of this gate.
 
 **Explicitly unsupported:** escaping function-typed closure returns/parameters,
 structural function captures (`E0320`) and concrete closure-slot capture.
+
+**Verification and destruction limits:**
+
+- LLVM 18 `llc` is unavailable in the current environment. The native execution
+  test is ignored, not passed; emitted LLVM has not been assembled or executed.
+- Cleanup glue is emitted per cleanable environment field in reverse field order.
+  The SIR environment has no per-field moved/initialized state, so exact-once
+  destruction for partial initialization is not proven. Direct owned-value moves
+  of non-Copy captures requiring cleanup and nested Move captures are rejected
+  because no runtime moved-field state is represented.
 
 ## M19.6 — Ownership, Escaping Lifetimes and Deterministic Destruction
 
@@ -139,6 +150,6 @@ structural function captures (`E0320`) and concrete closure-slot capture.
 
 ## Recommended next action
 
-Stop after M19.4. M19.5 should implement the SIR-to-LLVM contract: concrete LLVM
-environment struct generation, stack/heap environment storage, `{ ptr code, ptr env }`
-closure ABI, indirect closure invocation, closure drop calls and native execution tests.
+Complete M19.5 verification and destruction guarantees: run the ignored native test
+with LLVM 18, establish exact-once destruction for partial-initialization paths,
+and test cleanup ordering before starting M19.6.

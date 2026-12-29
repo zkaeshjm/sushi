@@ -1,17 +1,18 @@
 # M19 Closure Semantics and Environment Architecture
 
-**Status:** M19.1–M19.5 complete for the supported non-escaping subset. M19.5 adds
-concrete LLVM environment structs, closure/function-value payload lowering,
-indirect invocation and stack/heap environment allocation. Complete escape/lifetime
-analysis and returned/stored closure lifetime proof remain M19.6.
+**Status:** M19.1–M19.4 complete; M19.5 partial. LLVM environment structs,
+closure/function-value payload lowering, indirect invocation, allocation and
+per-field cleanup emission exist for a subset. LLVM 18 native execution is
+unverified, and exact-once destruction is not proven for capture move-out or
+partial-initialization paths. M19.6 has not started.
 
 ## 1. Executive summary
 
-Sushi closures are existing source expressions with the syntax `taking ... giving ...`
-or `taking ...` followed by a block ending in `end`. The repository currently supports
-parsing, function-value typing, capture discovery, and ownership analysis that moves or
-copies captures. It does not support native lowering, environment construction,
-closure invocation, escaping-closure lowering, or closure destruction.
+Sushi closures use the syntax `taking ... giving ...` or `taking ...` followed by a
+block ending in `end`. The repository supports parsing, function-value typing,
+capture discovery, ownership analysis, and partial native lowering for non-escaping
+closures. Escaping-closure lowering and fully verified deterministic destruction
+remain unsupported.
 
 M19.1 adopts the repository's accepted Phase 1 policy:
 
@@ -342,14 +343,14 @@ storage outside the closure owner.
 
 ## 8. Deterministic destruction
 
-The existing cleanup model supplies the base mechanism:
+The intended cleanup model uses the existing cleanup machinery:
 
 - scopes schedule drops in reverse declaration order;
 - cleanup flags guard conditional/early paths;
 - `DropPlace` marks an owned place destroyed;
 - recursive cleanup glue handles boxes, lists, maps, structures and choices.
 
-For closures:
+For closures, the required behavior is:
 
 1. a closure place has one drop action;
 2. stack closure drop destroys only the captures owned by the stack environment;
@@ -362,6 +363,14 @@ For closures:
 9. early return and loop exits route to the closure scope cleanup.
 
 No reference count decrement is added for closure environments.
+
+**Current implementation limit:** per-field cleanup helpers are emitted in reverse
+field order before heap deallocation. However, closure SIR has no runtime
+initialized/moved flags per environment field. Direct moves of non-Copy captures
+that require cleanup, when requested through owned-value lowering, and nested Move
+captures are rejected because there is no moved-field state; exact-once cleanup for
+all paths is not established. LLVM 18 `llc` was unavailable during verification,
+so native execution has not been demonstrated.
 
 ## 9. Typed SIR design
 

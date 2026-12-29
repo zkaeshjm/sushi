@@ -4,7 +4,7 @@ All notable changes to the Sushi language project are recorded here. The project
 follows a milestone-based pre-1.0 process; the language version is `0.1-draft` until the
 Phase 1 specification is ratified.
 
-## [Unreleased] — Native LLVM closure lowering (Milestone 19.5)
+## [Unreleased] — Partial native LLVM closure lowering (Milestone 19.5)
 
 ### Added
 
@@ -21,8 +21,9 @@ Phase 1 specification is ratified.
   produce explicit compiler diagnostics instead of dangling stack environments.
 - **Tests.**
   Closure driver tests now assert native LLVM emission for Copy/Move captures and
-  explicit rejection of escaping function-typed closure lifetimes. Native execution
-  is guarded until LLVM 18 `llc` is discoverable.
+  explicit rejection of escaping function-typed closure lifetimes. The native
+  execution test is ignored until LLVM 18 `llc` is available, so emitted LLVM has
+  not been natively verified.
 
 ### Known limits
 
@@ -30,8 +31,13 @@ Phase 1 specification is ratified.
   must add definite escape analysis.
 - Structural function captures remain rejected by `E0320`; concrete closure slots
   cannot currently be captured into another environment.
-- LLVM 18 `llc` was not discoverable in this verification environment, so native
-  closure execution could not be run; independent compiler tests passed.
+- Per-cleanable-field helpers emit cleanup in reverse environment-field order, but
+  SIR has no per-field initialized/moved state. Exact-once destruction after
+  partial initialization is therefore unproven. Direct owned-value moves of
+  non-Copy captures requiring cleanup and nested Move captures are rejected because
+  the environment has no moved-field state.
+- LLVM 18 `llc` was unavailable in this verification environment, so native
+  closure execution was not run; independent compiler tests passed.
 
 ## [Unreleased] — Typed SIR closure operations, lowering and verification (Milestone 19.4)
 

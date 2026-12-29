@@ -270,6 +270,80 @@ pub fn lower_module_with_closures(
         }
         functions.push(lowerer.builder.finish());
     }
+    let mut closure_definitions = BTreeMap::new();
+    let mut processed_closures = BTreeSet::new();
+    while let Some(key) = pending_closures
+        .keys()
+        .find(|key| !processed_closures.contains(*key))
+        .cloned()
+    {
+        processed_closures.insert(key.clone());
+        let task = pending_closures
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| "internal closure scheduling error".to_owned())?;
+        closure_definitions.insert(
+            task.definition_id.clone(),
+            ClosureDefinition {
+                definition_id: task.definition_id.clone(),
+                environment_id: task.environment_id.clone(),
+                source_closure_id: task.closure_id,
+                enclosing_symbol: task.enclosing_symbol.clone(),
+                signature: task.signature.clone(),
+                body_symbol: task.body_symbol.clone(),
+                generic_instance: task.generic_instance.clone(),
+            },
+        );
+        let environment = closures
+            .environment(&sushi_closures::EnvironmentId(task.environment_id.clone()))
+            .ok_or_else(|| {
+                format!(
+                    "missing closure environment `{}` while lowering closure body",
+                    task.environment_id
+                )
+            })?;
+        let mut lowerer = Lowerer::new_closure(
+            interface,
+            typed,
+            mono,
+            &constants,
+            closures,
+            &mut pending_closures,
+            &task.body_symbol,
+            &task.enclosing_symbol,
+            &task.signature,
+            &task.substitutions,
+            &task.definition_id,
+            &task.environment_id,
+            environment,
+        );
+        lowerer.lower_closure_body(&task.closure, &task.signature)?;
+        functions.push(lowerer.builder.finish());
+    }
+    for environment in closure_environments.values() {
+        for field in &environment.fields {
+            if !type_needs_cleanup_cleanup(interface, &field.ty, 0) {
+                continue;
+            }
+            let symbol =
+                closure_environment_drop_symbol(&environment.environment_id, field.field_index);
+            let mut lowerer = Lowerer::new(
+                interface,
+                typed,
+                mono,
+                &constants,
+                closures,
+                &mut pending_closures,
+                &symbol,
+                &Type::Nothing,
+                Vec::new(),
+            );
+            let value = lowerer.builder.parameter(field.ty.clone());
+            lowerer.emit_cleanup_complete(value, &field.ty)?;
+            lowerer.builder.terminate(Terminator::Return(None));
+            functions.push(lowerer.builder.finish());
+        }
+    }
     // Emit cleanup glue only for concrete recursive types reachable from the
     // lowered module (plus non-generic recursive declarations). Generic
     // templates themselves must not leak `Type::Parameter` into SIR.
@@ -427,56 +501,6 @@ pub fn lower_module_with_closures(
         lowerer.builder.terminate(Terminator::Return(Some(byte)));
         functions.push(lowerer.builder.finish());
     }
-    let mut closure_definitions = BTreeMap::new();
-    let mut processed_closures = BTreeSet::new();
-    while let Some(key) = pending_closures
-        .keys()
-        .find(|key| !processed_closures.contains(*key))
-        .cloned()
-    {
-        processed_closures.insert(key.clone());
-        let task = pending_closures
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| "internal closure scheduling error".to_owned())?;
-        closure_definitions.insert(
-            task.definition_id.clone(),
-            ClosureDefinition {
-                definition_id: task.definition_id.clone(),
-                environment_id: task.environment_id.clone(),
-                source_closure_id: task.closure_id,
-                enclosing_symbol: task.enclosing_symbol.clone(),
-                signature: task.signature.clone(),
-                body_symbol: task.body_symbol.clone(),
-                generic_instance: task.generic_instance.clone(),
-            },
-        );
-        let environment = closures
-            .environment(&sushi_closures::EnvironmentId(task.environment_id.clone()))
-            .ok_or_else(|| {
-                format!(
-                    "missing closure environment `{}` while lowering closure body",
-                    task.environment_id
-                )
-            })?;
-        let mut lowerer = Lowerer::new_closure(
-            interface,
-            typed,
-            mono,
-            &constants,
-            closures,
-            &mut pending_closures,
-            &task.body_symbol,
-            &task.enclosing_symbol,
-            &task.signature,
-            &task.substitutions,
-            &task.definition_id,
-            &task.environment_id,
-            environment,
-        );
-        lowerer.lower_closure_body(&task.closure, &task.signature)?;
-        functions.push(lowerer.builder.finish());
-    }
     Ok(Module {
         functions,
         structs: lower_structs(interface),
@@ -497,6 +521,10 @@ fn drop_glue_symbol(ty: &Type) -> String {
         }
     }
     symbol
+}
+
+fn closure_environment_drop_symbol(environment_id: &str, field_index: usize) -> String {
+    format!("__sushi_closure_env_drop_{environment_id}_{field_index}")
 }
 
 fn collection_drop_callback_symbol(ty: &Type) -> String {
@@ -3945,6 +3973,16 @@ impl<'a> Lowerer<'a> {
     fn lower_owned_value(&mut self, expression: &Expression) -> Result<ValueId, String> {
         let unwrapped = self.unwrap_parenthesized(expression);
         if let ExpressionKind::Identifier(identifier) = &unwrapped.kind {
+            if let Some(capture) = self.captures.get(&identifier.name) {
+                if !self.is_copy(&capture.ty)
+                    && type_needs_cleanup_cleanup(self.interface, &capture.ty, 0)
+                {
+                    return Err(format!(
+                        "moving non-Copy capture `{}` out of a closure is unsupported because its environment has no moved-field state",
+                        identifier.name
+                    ));
+                }
+            }
             if let Some((slot, _)) = self.local(&identifier.name) {
                 if self.closure_slots.contains_key(&slot) {
                     let owned_closure = self.fresh();

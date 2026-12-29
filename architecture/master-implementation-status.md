@@ -362,17 +362,19 @@ runtime allocation counters remain unsupported by the current ABI.
 
 ## Milestone 19 — Closures and capture analysis
 
-**Status: M19.1 COMPLETE; M19.2 COMPLETE; M19.3 COMPLETE; M19.4 COMPLETE; M19.5 COMPLETE (supported subset); M19.6–M19.7 NOT STARTED**
+**Status: M19.1 COMPLETE; M19.2 COMPLETE; M19.3 COMPLETE; M19.4 COMPLETE; M19.5 PARTIAL (LLVM emission only; native execution and exact-once destruction unverified); M19.6–M19.7 NOT STARTED**
 
 ### Evidence
 
 `function from (…) to R` types and closures parse/type-check. Ownership analysis
-models by-value captures, and M19.3 now generates concrete typed closure environment
-metadata and deterministic initialization plans in `sushi-closures` after
-monomorphization and ownership analysis. Native lowering still rejects closure
-expressions ("expression form Closure ... is not supported"); there are still no
-executable closure SIR operations, runtime environment allocation/free, closure ABI
-lowering, indirect invocation, escape analysis or environment drop glue.
+models by-value captures; M19.3 generates concrete typed environments; M19.4
+provides executable closure SIR; and M19.5 emits LLVM for a supported subset,
+including allocation, invocation, and per-field cleanup glue. LLVM 18 `llc` was
+unavailable, so native execution has not been verified. The SIR has no per-field
+initialized/moved state, so exact-once destruction after capture move-out or
+partial initialization is not established; unsupported nested Move cases and
+direct owned-value moves of non-Copy captures requiring cleanup are rejected.
+M19.6 has not started.
 
 ### M19.1 architecture completion
 
@@ -566,14 +568,15 @@ plans in typed SIR without native closure invocation or LLVM lowering.
   across 43 test binaries. All **29 failures** are environmental because LLVM 18 `llc`
   is not installed in this environment (`LLVM 18 \`llc\` was not found`); 0 non-`llc`
   test failures occurred.
-- Native closure execution, LLVM closure struct/ABI lowering, runtime environment
-  allocation/free, indirect native invocation, and environment drop glue remain
-  unimplemented and belong to M19.5+.
+- At the M19.4 checkpoint, native closure execution, LLVM closure struct/ABI
+  lowering, runtime environment allocation/free, indirect native invocation, and
+  environment drop glue remained unimplemented. M19.5 has since added partial
+  LLVM emission; see the current M19 status above for its verification limits.
 
 ### Next scope
 
-Stop after M19.4. M19.5 should implement the SIR-to-LLVM contract documented in
-`docs/design/m19-closures-architecture.md` §18.4.
+The next work is to complete M19.5 verification and destruction guarantees before
+starting M19.6, as detailed in `docs/roadmap/m19-closures.md`.
 
 ---
 
