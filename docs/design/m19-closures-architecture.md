@@ -1,6 +1,9 @@
-# M19.1 Closure Semantics and Environment Architecture
+# M19 Closure Semantics and Environment Architecture
 
-**Status:** M19.1 architecture complete; native closure implementation not started.
+**Status:** M19.1–M19.5 complete for the supported non-escaping subset. M19.5 adds
+concrete LLVM environment structs, closure/function-value payload lowering,
+indirect invocation and stack/heap environment allocation. Complete escape/lifetime
+analysis and returned/stored closure lifetime proof remain M19.6.
 
 ## 1. Executive summary
 
@@ -460,8 +463,10 @@ Closures do not introduce a second generic instantiation system.
 
 ## 12. Diagnostics
 
-M19.1 does not reserve new closure diagnostic codes. Implementation should reuse the
-existing registry.
+M19.1 did not reserve new closure diagnostic codes and implementation reuses the
+existing registry except for one explicit M19.3 addition: `E0320`
+(`UNSUPPORTED_CLOSURE_ENVIRONMENT`), reported when a concrete capture type has no
+native payload layout in `DataLayout`.
 
 | Case | Trigger example | Code | Expected behavior |
 |---|---|---|---|
@@ -476,6 +481,7 @@ existing registry.
 | Moving closure where owned parameter is required | closure passed after partial move | `E0316` | existing invalid-move diagnostic |
 | Thread closure capture | capture is raw pointer or otherwise not Sendable | `E0406` | reject thread boundary |
 | Conditional environment initialization | only fields initialized on some paths | `E0409` | reject uninitialized environment |
+| Capture type without native layout | closure captures a `function from ... to ...` or other layout-less value | `E0320` | reject before layout generation |
 
 Native lowering failures should be reported as compiler diagnostics rather than
 internal panic/debug text; SIR lowering rejection should carry the closure span and
@@ -634,13 +640,249 @@ variables, capture/environment count consistency and unresolved inference variab
 The source-level generic template may contain `Type::Parameter` and is expected to be
 concretized before backend lowering.
 
-## 17. Fundamental compatibility result
+## 17. M19.3 concrete environment generation
+
+### 17.1 Prerequisite audit
+
+M19.2 metadata was audited before adding M19.3 environment generation:
+
+| Prerequisite | Status | Evidence | M19.3 use |
+|---|---|---|---|
+| Stable closure identity | VERIFIED | `ClosureId(NodeId)`, `ClosureInstanceId { enclosing_symbol, closure_id }`, monomorphized descriptor keys | `ClosureEnvironment.closure_id`, `EnvironmentId`, instance index and nested links |
+| Typed capture metadata | VERIFIED | `TypedProgram.closure_captures`, `ClosureCapture`, `EnvironmentField`, monomorphized `ClosureEnvironmentDescriptor` | Ordered field construction; `ClosureCaptureFact` supplies ownership-analysis spans/types |
+| Copy/move classification | VERIFIED | Canonical `sushi_types::is_copy_type`, shared by type checker, ownership checker/CFG, mono concretization and closure generation | Copy ownership produces `InitializationOperation::Copy`; owned ownership produces `Move` |
+| Deterministic ordering | VERIFIED | First-reference capture discovery, `field_index`, `BTreeMap` environment/instance maps | Ordered fields, ordered plan steps, sorted child links, stable IDs |
+| Environment descriptors | VERIFIED | `ClosureEnvironmentDescriptor`; mono concretization now covers functions, implementation methods and constant initializers | Generator consumes only concrete descriptor fields, never source templates |
+| Generic substitution | VERIFIED | Mono substitutes captures and recomputes ownership per instance; required-type guards reject unresolved types | Concrete fields/layout; `GenericInstanceIdentity` records canonical, symbol, arguments and substitutions |
+| Nested closure support | VERIFIED | Nested captures have independent `ClosureId`s and descriptors; ownership facts are recorded per closure | Lexical parent/child environment links and enclosing-field initialization sources |
+| Descriptor validation | VERIFIED | `TypedProgram::validate_closure_metadata`, `MonoProgram::validate_concrete_closure_environments`, generator checks | Full program validator catches malformed generated representations and invariant violations |
+
+Method implementations are keyed by the shared
+`sushi_mono::implementation_method_symbol` helper. Constant initializer closures are
+scanned for forward compatibility, although the current type checker rejects
+closure-valued constants as non-constant expressions.
+
+### 17.2 Generated representation
+
+The new `compiler/crates/sushi-closures` crate inserts one stage between ownership
+analysis and lowering:
+
+```text
+parse -> resolve -> types -> mono -> ownership + per-instance ownership
+      -> closure environment generation -> lowering/SIR -> opt -> LLVM
+```
+
+For every concrete descriptor the generator produces a `ClosureEnvironment`:
+
+- `environment_id`: deterministic `__sushi_env__` identity derived from the
+  concrete enclosing symbol, closure node ID and ordered concrete field types;
+- `closure_id` and `enclosing_symbol`, plus optional `GenericInstanceIdentity` for
+  monomorphized generic instances;
+- ordered `ClosureEnvironmentField` entries carrying field index, source variable ID,
+  source capture name, concrete `Type`, `CaptureOwnership`, capture-use span, byte
+  offset, size, alignment and initialization requirement;
+- `EnvironmentLayout { target, size, align }` computed by the shared `DataLayout`
+  (`x86_64-linux-gnu (System V)`) with per-field offsets from
+  `DataLayout::struct_field_offsets` and overall size/alignment from
+  `DataLayout::struct_size_align`;
+- `StoragePolicy::NoStorage` for empty environments (size 0, alignment 1) and
+  `StoragePolicy::Deferred` for non-empty environments until escape analysis exists;
+- `parent_closure`/`parent_environment` and sorted `nested_environments` links for
+  lexical nesting inside the same concrete enclosing symbol;
+- `ClosureEnvironmentProgram` maps deterministic `EnvironmentId` values to
+  environments and `ClosureInstanceId` values to environment IDs, with lookup helpers
+  for later stages.
+
+`field_for_variable` and `field_index_for_variable` provide the capture-to-field
+mapping. Concrete fields never contain cancelled views, borrowed/changing views or
+unresolved generic types. Types without a native payload layout in `DataLayout`
+(such as structural function values in the current subset) report source diagnostic
+`E0320` instead of reaching layout or backend stages.
+
+### 17.3 Deterministic initialization plans
+
+Each environment has an `InitializationPlan` with steps in capture/field order. A
+step records its order, destination field index/name/type, operation (`Copy` or
+`Move`), source identity, source state transition, destination field state transition
+and capture span. Sources are either:
+
+- `Binding { variable, name, span }` for an enclosing scope binding, including a local
+  binding inside a nested enclosing closure body; or
+- `EnclosingField { environment_id, closure_id, field_index }` when a nested closure
+  captures an outer variable already stored in an enclosing environment.
+
+Ownership transitions are explicit:
+
+- `Copy`: source `Initialized -> Initialized`, field `Uninitialized -> Initialized`;
+- `Move`: source `Initialized -> Moved`, field `Uninitialized -> Initialized`.
+
+The partial-initialization policy is `PrefixOnly`: steps are ordered, an interrupted
+plan initializes only its completed prefix, and later fields remain uninitialized.
+`initialized_fields_after(completed_steps)` and `field_states_after(completed_steps)`
+expose safe partial-state queries. M19.3 records this metadata only; cleanup flags,
+environment drop glue and runtime allocation remain later milestones.
+
+### 17.4 Integration, diagnostics and validation
+
+`ClosureOwnershipFacts::from_outputs` aggregates capture facts from the module-level
+ownership output and concrete per-instance ownership outputs keyed by monomorphized
+symbol. The driver runs module and per-instance ownership checks, then generates and
+validates closure environments before lowering, and retains the generated
+`ClosureEnvironmentProgram` in the frontend for later stages.
+
+Generation separates two failure classes in `ClosureEnvironmentErrors`:
+
+- source `DiagnosticBag` failures (`E0306` unresolved concrete capture, `E0405`
+  borrowed/changing capture view, `E0320` unsupported capture layout) rendered with
+  source context; and
+- `internal_errors: Vec<String>` for broken compiler invariants (descriptor/identity
+  mismatch, missing capture facts, inconsistent ownership classification, malformed
+  layout/link/plan state).
+
+`validate_closure_environments` independently rejects malformed generated programs:
+identity/map-key/instance-index mismatches, field index/duplicate/alignment/overlap
+errors, unresolved or borrowed field types, empty-environment layout or storage policy
+errors, invalid parent/child links and cycles, unresolved generic instance types,
+missing/duplicate/reordered initialization steps, wrong Copy/Move operations, invalid
+source/destination ownership transitions, missing source fields/types/variables and
+final-state mismatches.
+
+### 17.5 M19.3 boundary
+
+M19.3 added metadata and initialization planning only. It did **not** add executable
+closure SIR instructions, runtime environment allocation/free, closure value ABI
+lowering, indirect closure invocation or environment drop glue. M19.4 builds directly
+on `ClosureEnvironmentProgram` and its initialization plans.
+
+## 18. M19.4 typed SIR closure operations, lowering and verification
+
+**Status: COMPLETE** (SIR representation, source-to-SIR lowering and verification;
+no LLVM closure lowering or runtime allocation).
+
+### 18.1 Implemented SIR types and operations (`sushi-ir`)
+
+`compiler/crates/sushi-ir/src/closure.rs` and `lib.rs` define self-contained closure
+SIR types and metadata copied into `sushi_ir::Module`:
+
+- `SirType`: distinguishes `Value(Type)`, `FunctionValue(FunctionSignature)`,
+  `FunctionPointer(FunctionSignature)`, `Closure { definition, signature }`,
+  `Environment(String)` and `ClosurePointer(String)`.
+- Module metadata: `closure_environments` (`ClosureEnvironment`, fields,
+  `ClosureEnvironmentLayout`, `ClosureStoragePolicy`, `ClosureInitializationPlan`,
+  parent/child links) and `closure_definitions` (`ClosureDefinition` linking
+  `definition_id`, `environment_id`, `source_closure_id`, `enclosing_symbol`,
+  `signature`, `body_symbol`, and optional `ClosureGenericInstance`).
+- Function metadata: `ClosureFunctionMetadata` records `definition_id`,
+  `environment_id`, and the hidden `environment_parameter` SSA value.
+- Environment operations: `ClosureEnvironmentCreate`,
+  `ClosureEnvironmentInitializeField` (`Copy`/`Move`, `ClosureCaptureSource::Value`
+  or `ClosureCaptureSource::EnclosingField`), `ClosureEnvironmentFinish`,
+  `ClosureEnvironmentReadField`, `ClosureEnvironmentMove`, `ClosureEnvironmentDrop`.
+- Concrete closure operations: `ClosureConstruct`, `ClosureInvoke` (non-consuming),
+  `ClosureMove`, `ClosureDrop`.
+- Closure stack-slot operations: `ClosureAlloca`, `ClosureLoad` (produces borrowed
+  `OWN_INIT | CLOSURE_BORROWED` closure value), `ClosureStore`, `ClosureMoveOut`,
+  `ClosureDropPlace`.
+- Structural function-value operations: `FunctionPointer`,
+  `FunctionValueFromPointer`, `FunctionValueFromClosure` (consuming erase to
+  `Type::Function`), `FunctionValueInvoke` (non-consuming), `FunctionValueDrop`.
+
+### 18.2 Implemented source-to-SIR lowering (`sushi-lower`, `sushi-driver`)
+
+`sushi-driver` passes `&frontend.closures` to `sushi_lower::lower_module_with_closures`.
+The lowerer maintains exact `VariableId -> (ValueId, Type)` bindings per scope alongside
+`closure_slots`, `function_slots`, `captures`, `closure_environment`, and a
+`pending_closures` worklist:
+
+- **Closure expression lowering (`lower_closure_value`):** looks up the concrete
+  `ClosureEnvironment` by `(enclosing_symbol, ClosureId)`, validates the concrete
+  `FunctionSignature`, derives deterministic `closure::{env_id}` and
+  `__sushi_closure_body__{env_id}` identities, queues the closure body, emits
+  `ClosureEnvironmentCreate`, initializes each field in plan order (`Load` for `Copy`,
+  `MoveOut` + drop-flag clearing + dead marking for `Move`, or
+  `ClosureCaptureSource::EnclosingField` for nested closures), emits
+  `ClosureEnvironmentFinish`, and emits `ClosureConstruct`.
+- **Closure storage and erasure:** `remember cb = taking ...` binds `cb` to a
+  concrete `ClosureAlloca`/`ClosureStore` slot (cleaned up with `ClosureDropPlace`).
+  Moving a closure out of a slot (`give back`, call argument, assignment to a
+  structural variable) emits `ClosureMoveOut` + `FunctionValueFromClosure`. Bare
+  closure expressions in value position emit `FunctionValueFromClosure`. Non-closure
+  `Type::Function` slots are tracked in `function_slots` and released with `MoveOut`
+  + `FunctionValueDrop`.
+- **Closure body lowering (`lower_closure_body`):** creates each body with its hidden
+  `environment_parameter`, maps source captures to `CaptureBinding { field_index, ty }`,
+  handles expression and block bodies (including `Type::Nothing` returns and trapping
+  fallthrough), and queues nested closures using the enclosing concrete symbol and
+  generic substitutions.
+- **Capture reads:** `ExpressionKind::Identifier` checks locals first (preserving
+  shadowing), then `self.captures` to emit `ClosureEnvironmentReadField`, and then
+  constants.
+- **Closure invocation (`ResolvedCall::FunctionValue`):** direct closure-slot calls
+  emit non-consuming `ClosureLoad` + `ClosureInvoke` (preserving definition and
+  environment identity); immediate closure calls emit `ClosureInvoke` + `ClosureDrop`;
+  structural callable calls emit `FunctionValueInvoke` (dropping owned temporaries
+  with `FunctionValueDrop`).
+- **Unsupported captures:** concrete closure-slot captures and missing/mismatched
+  enclosing environment descriptors fail with explicit lowering diagnostics instead
+  of silently resolving to unrelated locals.
+
+### 18.3 Verifier guarantees (`sushi-ir`)
+
+`verify_module` validates closure metadata, initialization plans, instructions and
+ownership CFG states:
+
+- map-key/embedded identity agreement, non-empty enclosing symbols, concrete generic
+  instances, layout alignment/overlap/extent/storage invariants, and canonical empty
+  environments (`size = 0`, `align = 1`, `NoStorage`);
+- nested parent/child symmetry, same enclosing symbol, no self-parent/self-child;
+- initialization plan completeness, capture order, duplicate/missing fields, field
+  name/type agreement, `Copy`/`Move` agreement with `CaptureOwnership`, valid
+  source/destination transitions, prefix-only cleanup, and enclosing-field checks;
+- instruction-level checks for unknown definitions/environments, out-of-range field
+  indices, source/field type agreement, enclosing-field vs value source plan
+  agreement, `ClosureConstruct` definition/environment matching, invocation arity,
+  argument types, result type, and non-`Nothing` destination requirements;
+- CFG ownership tracking across `ENV_OPEN`, `ENV_FINISHED`, `ENV_MOVED`, `ENV_DROPPED`,
+  `ENV_UNAVAILABLE`, `CLOSURE_BORROWED`, closure slots, and `FunctionValue` tracking
+  through `Alloca`, `Reinitialize`/`Store`, `Load`, `MoveOut`, `Call`,
+  `ClosureInvoke`, `FunctionValueInvoke`, `ClosureEnvironmentReadField`, and
+  `VariantField`.
+
+### 18.4 Explicit LLVM boundary and M19.5 contract
+
+`sushi-llvm` does **not** implement closure lowering. `unsupported_closure_feature`
+rejects any module containing closure environments, closure definitions, closure body
+functions, or closure/function-value SIR instructions with:
+
+```text
+unsupported closure lowering: LLVM emission does not implement ... (M19.4 stops at verified SIR)
+```
+
+M19.5 must implement the SIR-to-LLVM contract:
+
+1. Lower `ClosureEnvironment` descriptors to concrete LLVM struct types matching
+   `DataLayout`.
+2. Lower `ClosureEnvironmentCreate`, `ClosureEnvironmentInitializeField`,
+   `ClosureEnvironmentFinish`, `ClosureEnvironmentReadField`,
+   `ClosureEnvironmentMove`, and `ClosureEnvironmentDrop` using stack or heap storage
+   (per storage policy) without untyped buffers.
+3. Lower `ClosureConstruct` / `ClosureAlloca` / `ClosureLoad` / `ClosureStore` /
+   `ClosureMoveOut` / `ClosureDropPlace` / `ClosureMove` / `ClosureDrop` to
+   `{ ptr code, ptr environment }` values and deterministic cleanup.
+4. Lower `ClosureFunctionMetadata` bodies with the hidden environment pointer parameter
+   and preserve ordinary direct named-function calls.
+5. Lower `ClosureInvoke`, `FunctionPointer`, `FunctionValueFromPointer`,
+   `FunctionValueFromClosure`, `FunctionValueInvoke`, and `FunctionValueDrop` with
+   the unified closure ABI and indirect calls.
+
+## 19. Fundamental compatibility result
 
 The repository's existing by-value capture policy is compatible with the hybrid
 memory model. It avoids dangling references and permits a stack or heap environment
 to own concrete captures.
 
-The main implementation blocker is not syntax or typing. It is the missing typed
-closure/environment representation across monomorphization, ownership CFG, SIR,
-lowering and LLVM. M19.2 should start by adding capture metadata and closure type
-identity without changing LLVM lowering yet.
+M19.3 provides the concrete typed environment and initialization-plan metadata, and
+M19.4 provides the verified typed SIR closure representation and source-to-SIR
+lowering. The remaining implementation work for native closure execution lives in
+LLVM/runtime lowering (M19.5), escape/lifetime destruction hardening (M19.6), and
+optimization/benchmarking (M19.7).

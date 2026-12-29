@@ -3,28 +3,49 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use sushi_closures::ClosureEnvironmentProgram;
 use sushi_hir::Type;
 use sushi_hir::interface::{
     ImplementationInfo, MethodInfo, ModuleInterface, ReceiverKind, StructureInfo,
 };
 use sushi_ir::{
-    BinaryOp, BlockId, EnumLayout, FunctionBuilder, Instruction, Module, Terminator, UnaryOp,
-    ValueId,
+    BinaryOp, BlockId, ClosureCaptureOperation, ClosureCaptureSource, ClosureDefinition,
+    ClosureEnvironment as SirClosureEnvironment, ClosureEnvironmentField as SirClosureField,
+    ClosureEnvironmentLayout as SirClosureLayout, ClosureGenericInstance,
+    ClosureInitializationPlan as SirClosurePlan, ClosureInitializationSource as SirClosureSource,
+    ClosureInitializationStep as SirClosureStep, ClosureOwnershipState as SirClosureState,
+    ClosureStoragePolicy as SirClosureStoragePolicy, EnumLayout, FunctionBuilder,
+    FunctionSignature, Instruction, Module, Terminator, UnaryOp, ValueId,
 };
-use sushi_mono::MonoProgram;
+use sushi_mono::{MonoProgram, implementation_method_symbol};
 use sushi_syntax::ast::{
     self, BinaryOperator, Block, Expression, ExpressionKind, Literal, Pattern, PatternKind,
     PatternLiteral, Place, PlaceKind, RepeatClause, Statement, StatementKind, UnaryOperator,
 };
-use sushi_types::{ResolvedCall, TypedProgram};
+use sushi_types::{ClosureId, ResolvedCall, TypedProgram, VariableId};
 
-/// Lowers supported functions, implementations and structures to SIR.
+/// Lowers supported functions, implementations and structures to SIR using
+/// empty closure metadata for compatibility with callers that have no closures.
 pub fn lower_module(
     module: &ast::Module,
     interface: &ModuleInterface,
     typed: &TypedProgram,
     mono: &MonoProgram,
 ) -> Result<Module, String> {
+    let empty = ClosureEnvironmentProgram::default();
+    lower_module_with_closures(module, interface, typed, mono, &empty)
+}
+
+/// Lowers functions, implementations, structures and closure instances to SIR.
+pub fn lower_module_with_closures(
+    module: &ast::Module,
+    interface: &ModuleInterface,
+    typed: &TypedProgram,
+    mono: &MonoProgram,
+    closures: &ClosureEnvironmentProgram,
+) -> Result<Module, String> {
+    let closure_environments = convert_closure_environments(closures);
+    let mut pending_closures: BTreeMap<String, PendingClosure> = BTreeMap::new();
     let constants: BTreeMap<String, &Expression> = module
         .declarations
         .iter()
@@ -54,6 +75,8 @@ pub fn lower_module(
                     typed,
                     mono,
                     &constants,
+                    closures,
+                    &mut pending_closures,
                     &info.canonical,
                     &info.result,
                     Vec::new(),
@@ -68,8 +91,13 @@ pub fn lower_module(
                     let parameter = &info.parameters[index];
                     let is_view = matches!(parameter.ty, Type::Borrowed(_) | Type::Changing(_));
                     let slot = lowerer.declare_parameter(&parameter.name, ty.clone(), value);
+                    lowerer.record_variable(function.parameters[index].name.id, slot, ty.clone());
                     if !is_view {
-                        lowerer.configure_drops(slot, &ty, true);
+                        if matches!(ty, Type::Function { .. }) {
+                            lowerer.function_slots.insert(slot);
+                        } else {
+                            lowerer.configure_drops(slot, &ty, true);
+                        }
                     }
                 }
                 let falls = lowerer.lower_block(&function.body)?;
@@ -109,6 +137,8 @@ pub fn lower_module(
                         typed,
                         mono,
                         &constants,
+                        closures,
+                        &mut pending_closures,
                         &symbol,
                         &method_info.result,
                         Vec::new(),
@@ -116,6 +146,7 @@ pub fn lower_module(
                     let this_ty = info.target.clone();
                     let this_value = lowerer.builder.parameter(this_ty.clone());
                     let this_slot = lowerer.declare_parameter("this", this_ty.clone(), this_value);
+                    lowerer.record_variable(method.name.id, this_slot, this_ty.clone());
                     if method_info.receiver == ReceiverKind::Owning {
                         lowerer.configure_drops(this_slot, &this_ty, true);
                     }
@@ -130,8 +161,27 @@ pub fn lower_module(
                     {
                         let is_view = matches!(parameter.ty, Type::Borrowed(_) | Type::Changing(_));
                         let slot = lowerer.declare_parameter(&parameter.name, ty.clone(), value);
+                        if let Some(variable_id) =
+                            method
+                                .parameters
+                                .iter()
+                                .find_map(|ast_param| match ast_param {
+                                    ast::MethodParameter::Value(value)
+                                        if value.name.name == parameter.name =>
+                                    {
+                                        Some(value.name.id)
+                                    }
+                                    _ => None,
+                                })
+                        {
+                            lowerer.record_variable(variable_id, slot, ty.clone());
+                        }
                         if !is_view {
-                            lowerer.configure_drops(slot, &ty, true);
+                            if matches!(ty, Type::Function { .. }) {
+                                lowerer.function_slots.insert(slot);
+                            } else {
+                                lowerer.configure_drops(slot, &ty, true);
+                            }
                         }
                     }
                     let falls = lowerer.lower_block(&method.body)?;
@@ -179,6 +229,8 @@ pub fn lower_module(
             typed,
             mono,
             &constants,
+            closures,
+            &mut pending_closures,
             &instance.symbol,
             &result,
             substitutions,
@@ -196,8 +248,13 @@ pub fn lower_module(
                 Type::Borrowed(_) | Type::Changing(_)
             );
             let slot = lowerer.declare_parameter(&parameter.name, ty.clone(), value);
+            lowerer.record_variable(body.parameters[index].name.id, slot, ty.clone());
             if !is_view {
-                lowerer.configure_drops(slot, &ty, true);
+                if matches!(ty, Type::Function { .. }) {
+                    lowerer.function_slots.insert(slot);
+                } else {
+                    lowerer.configure_drops(slot, &ty, true);
+                }
             }
         }
         let falls = lowerer.lower_block(&body.body)?;
@@ -223,6 +280,8 @@ pub fn lower_module(
             typed,
             mono,
             &constants,
+            closures,
+            &mut pending_closures,
             &drop_glue_symbol(&ty),
             &Type::Nothing,
             Vec::new(),
@@ -240,6 +299,8 @@ pub fn lower_module(
             typed,
             mono,
             &constants,
+            closures,
+            &mut pending_closures,
             &callback,
             &Type::Nothing,
             Vec::new(),
@@ -263,6 +324,8 @@ pub fn lower_module(
             typed,
             mono,
             &constants,
+            closures,
+            &mut pending_closures,
             &map_hash_callback_symbol(&ty),
             &Type::NaturalNumber,
             Vec::new(),
@@ -311,6 +374,8 @@ pub fn lower_module(
             typed,
             mono,
             &constants,
+            closures,
+            &mut pending_closures,
             &map_eq_callback_symbol(&ty),
             &Type::Byte,
             Vec::new(),
@@ -362,11 +427,63 @@ pub fn lower_module(
         lowerer.builder.terminate(Terminator::Return(Some(byte)));
         functions.push(lowerer.builder.finish());
     }
+    let mut closure_definitions = BTreeMap::new();
+    let mut processed_closures = BTreeSet::new();
+    while let Some(key) = pending_closures
+        .keys()
+        .find(|key| !processed_closures.contains(*key))
+        .cloned()
+    {
+        processed_closures.insert(key.clone());
+        let task = pending_closures
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| "internal closure scheduling error".to_owned())?;
+        closure_definitions.insert(
+            task.definition_id.clone(),
+            ClosureDefinition {
+                definition_id: task.definition_id.clone(),
+                environment_id: task.environment_id.clone(),
+                source_closure_id: task.closure_id,
+                enclosing_symbol: task.enclosing_symbol.clone(),
+                signature: task.signature.clone(),
+                body_symbol: task.body_symbol.clone(),
+                generic_instance: task.generic_instance.clone(),
+            },
+        );
+        let environment = closures
+            .environment(&sushi_closures::EnvironmentId(task.environment_id.clone()))
+            .ok_or_else(|| {
+                format!(
+                    "missing closure environment `{}` while lowering closure body",
+                    task.environment_id
+                )
+            })?;
+        let mut lowerer = Lowerer::new_closure(
+            interface,
+            typed,
+            mono,
+            &constants,
+            closures,
+            &mut pending_closures,
+            &task.body_symbol,
+            &task.enclosing_symbol,
+            &task.signature,
+            &task.substitutions,
+            &task.definition_id,
+            &task.environment_id,
+            environment,
+        );
+        lowerer.lower_closure_body(&task.closure, &task.signature)?;
+        functions.push(lowerer.builder.finish());
+    }
     Ok(Module {
         functions,
         structs: lower_structs(interface),
         enums: lower_enums(interface),
         struct_generics: lower_struct_generics(interface),
+        closure_environments,
+        closure_definitions,
     })
 }
 
@@ -663,12 +780,182 @@ fn lower_structs(interface: &ModuleInterface) -> BTreeMap<String, Vec<Type>> {
 }
 
 fn impl_symbol(contract: &str, target: &Type, method: &str) -> String {
-    format!("__impl__{contract}__{target}__{method}")
+    implementation_method_symbol(contract, target, method)
+}
+
+#[derive(Clone)]
+struct PendingClosure {
+    definition_id: String,
+    environment_id: String,
+    body_symbol: String,
+    enclosing_symbol: String,
+    closure_id: ClosureId,
+    closure: ast::ClosureExpression,
+    signature: FunctionSignature,
+    substitutions: Vec<(String, Type)>,
+    generic_instance: Option<ClosureGenericInstance>,
+}
+
+#[derive(Clone)]
+struct CaptureBinding {
+    field_index: u32,
+    ty: Type,
+}
+
+fn closure_definition_id(environment_id: &str) -> String {
+    format!("closure::{environment_id}")
+}
+
+fn closure_body_symbol(environment_id: &str) -> String {
+    format!("__sushi_closure_body__{environment_id}")
+}
+
+fn convert_closure_operation(
+    operation: sushi_closures::InitializationOperation,
+) -> ClosureCaptureOperation {
+    match operation {
+        sushi_closures::InitializationOperation::Copy => ClosureCaptureOperation::Copy,
+        sushi_closures::InitializationOperation::Move => ClosureCaptureOperation::Move,
+    }
+}
+
+fn convert_closure_state(state: sushi_closures::OwnershipState) -> SirClosureState {
+    match state {
+        sushi_closures::OwnershipState::Uninitialized => SirClosureState::Uninitialized,
+        sushi_closures::OwnershipState::Initialized => SirClosureState::Initialized,
+        sushi_closures::OwnershipState::Moved => SirClosureState::Moved,
+    }
+}
+
+fn convert_closure_environments(
+    program: &ClosureEnvironmentProgram,
+) -> BTreeMap<String, SirClosureEnvironment> {
+    program
+        .environments
+        .iter()
+        .map(|(id, environment)| {
+            let fields = environment
+                .fields
+                .iter()
+                .map(|field| SirClosureField {
+                    field_index: field.field_index,
+                    variable: field.variable,
+                    name: field.name.clone(),
+                    ty: field.ty.clone(),
+                    ownership: field.ownership,
+                    span: field.span,
+                    offset: field.offset,
+                    size: field.size,
+                    align: field.align,
+                    requires_initialization: field.requires_initialization,
+                })
+                .collect();
+            let storage_policy = match environment.storage_policy {
+                sushi_closures::StoragePolicy::NoStorage => SirClosureStoragePolicy::NoStorage,
+                sushi_closures::StoragePolicy::Stack => SirClosureStoragePolicy::Stack,
+                sushi_closures::StoragePolicy::Heap => SirClosureStoragePolicy::Heap,
+                sushi_closures::StoragePolicy::Deferred => SirClosureStoragePolicy::Deferred,
+            };
+            let steps = environment
+                .initialization
+                .steps
+                .iter()
+                .map(|step| {
+                    let source = match &step.source {
+                        sushi_closures::InitializationSource::Binding {
+                            variable,
+                            name,
+                            span,
+                        } => SirClosureSource::Binding {
+                            variable: *variable,
+                            name: name.clone(),
+                            span: *span,
+                        },
+                        sushi_closures::InitializationSource::EnclosingField {
+                            environment_id,
+                            closure_id,
+                            field_index,
+                        } => SirClosureSource::EnclosingField {
+                            environment_id: environment_id.as_str().to_owned(),
+                            closure_id: *closure_id,
+                            field_index: *field_index,
+                        },
+                    };
+                    SirClosureStep {
+                        order: step.order,
+                        field_index: step.field_index,
+                        field_name: step.field_name.clone(),
+                        field_type: step.field_type.clone(),
+                        operation: convert_closure_operation(step.operation),
+                        source,
+                        source_state_before: convert_closure_state(step.source_state_before),
+                        source_state_after: convert_closure_state(step.source_state_after),
+                        field_state_before: convert_closure_state(step.field_state_before),
+                        field_state_after: convert_closure_state(step.field_state_after),
+                        span: step.span,
+                    }
+                })
+                .collect();
+            let metadata = SirClosureEnvironment {
+                environment_id: environment.environment_id.as_str().to_owned(),
+                closure_id: environment.closure_id,
+                enclosing_symbol: environment.enclosing_symbol.clone(),
+                generic_instance: environment.generic_instance.as_ref().map(|instance| {
+                    ClosureGenericInstance {
+                        canonical: instance.canonical.clone(),
+                        symbol: instance.symbol.clone(),
+                        arguments: instance.arguments.clone(),
+                        substitutions: instance.substitutions.clone(),
+                    }
+                }),
+                fields,
+                layout: SirClosureLayout {
+                    target: environment.layout.target.clone(),
+                    size: environment.layout.size,
+                    align: environment.layout.align,
+                },
+                storage_policy,
+                parent_closure: environment.parent_closure,
+                parent_environment: environment
+                    .parent_environment
+                    .as_ref()
+                    .map(|parent| parent.as_str().to_owned()),
+                nested_environments: environment
+                    .nested_environments
+                    .iter()
+                    .map(|child| child.as_str().to_owned())
+                    .collect(),
+                initialization: SirClosurePlan {
+                    environment_id: environment
+                        .initialization
+                        .environment_id
+                        .as_str()
+                        .to_owned(),
+                    steps,
+                    initial_field_states: environment
+                        .initialization
+                        .initial_field_states
+                        .iter()
+                        .map(|state| convert_closure_state(*state))
+                        .collect(),
+                    final_field_states: environment
+                        .initialization
+                        .final_field_states
+                        .iter()
+                        .map(|state| convert_closure_state(*state))
+                        .collect(),
+                    prefix_only: environment.initialization.partial_policy.is_prefix_only(),
+                },
+            };
+            (id.as_str().to_owned(), metadata)
+        })
+        .collect()
 }
 
 #[derive(Default, Clone)]
 struct LowerScope {
     locals: BTreeMap<String, (ValueId, Type)>,
+    variables: BTreeMap<sushi_syntax::ast::NodeId, (ValueId, Type)>,
     order: Vec<String>,
 }
 
@@ -690,6 +977,8 @@ struct Lowerer<'a> {
     typed: &'a TypedProgram,
     mono: &'a MonoProgram,
     constants: &'a BTreeMap<String, &'a Expression>,
+    closures: &'a ClosureEnvironmentProgram,
+    pending_closures: &'a mut BTreeMap<String, PendingClosure>,
     builder: FunctionBuilder,
     scopes: Vec<LowerScope>,
     loops: Vec<(BlockId, BlockId, usize)>,
@@ -698,6 +987,16 @@ struct Lowerer<'a> {
     dead_places: BTreeMap<ValueId, BTreeSet<Vec<String>>>,
     /// Concrete type substitutions for a monomorphized generic instance.
     substitutions: Vec<(String, Type)>,
+    /// Actual enclosing symbol used to look up concrete closure instances.
+    enclosing_symbol: String,
+    /// Variables bound to concrete closure stack slots.
+    closure_slots: BTreeMap<ValueId, String>,
+    /// Ordinary local slots holding structural function values.
+    function_slots: BTreeSet<ValueId>,
+    /// Immutable capture bindings for a closure body's hidden environment.
+    captures: BTreeMap<String, CaptureBinding>,
+    /// Hidden environment SSA parameter and identity for closure bodies.
+    closure_environment: Option<(String, ValueId)>,
 }
 
 fn strip_views_cleanup(ty: &Type) -> Type {
@@ -1005,11 +1304,14 @@ fn emit_cleanup_glue_body(
 }
 
 impl<'a> Lowerer<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         interface: &'a ModuleInterface,
         typed: &'a TypedProgram,
         mono: &'a MonoProgram,
         constants: &'a BTreeMap<String, &'a Expression>,
+        closures: &'a ClosureEnvironmentProgram,
+        pending_closures: &'a mut BTreeMap<String, PendingClosure>,
         name: &str,
         result: &Type,
         substitutions: Vec<(String, Type)>,
@@ -1019,6 +1321,8 @@ impl<'a> Lowerer<'a> {
             typed,
             mono,
             constants,
+            closures,
+            pending_closures,
             builder: FunctionBuilder::new(name.to_owned(), result.clone()),
             scopes: vec![LowerScope::default()],
             loops: Vec::new(),
@@ -1026,11 +1330,118 @@ impl<'a> Lowerer<'a> {
             drop_info: BTreeMap::new(),
             dead_places: BTreeMap::new(),
             substitutions,
+            enclosing_symbol: name.to_owned(),
+            closure_slots: BTreeMap::new(),
+            function_slots: BTreeSet::new(),
+            captures: BTreeMap::new(),
+            closure_environment: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_closure(
+        interface: &'a ModuleInterface,
+        typed: &'a TypedProgram,
+        mono: &'a MonoProgram,
+        constants: &'a BTreeMap<String, &'a Expression>,
+        closures: &'a ClosureEnvironmentProgram,
+        pending_closures: &'a mut BTreeMap<String, PendingClosure>,
+        body_symbol: &str,
+        enclosing_symbol: &str,
+        signature: &FunctionSignature,
+        substitutions: &[(String, Type)],
+        definition_id: &str,
+        environment_id: &str,
+        environment: &sushi_closures::ClosureEnvironment,
+    ) -> Self {
+        let mut builder = FunctionBuilder::new(body_symbol.to_owned(), signature.result.clone());
+        let environment_parameter = builder
+            .closure_environment_parameter(definition_id.to_owned(), environment_id.to_owned());
+        let captures = environment
+            .fields
+            .iter()
+            .map(|field| {
+                (
+                    field.name.clone(),
+                    CaptureBinding {
+                        field_index: field.field_index as u32,
+                        ty: field.ty.clone(),
+                    },
+                )
+            })
+            .collect();
+        Self {
+            interface,
+            typed,
+            mono,
+            constants,
+            closures,
+            pending_closures,
+            builder,
+            scopes: vec![LowerScope::default()],
+            loops: Vec::new(),
+            lowering_constant: Vec::new(),
+            drop_info: BTreeMap::new(),
+            dead_places: BTreeMap::new(),
+            substitutions: substitutions.to_vec(),
+            enclosing_symbol: enclosing_symbol.to_owned(),
+            closure_slots: BTreeMap::new(),
+            function_slots: BTreeSet::new(),
+            captures,
+            closure_environment: Some((environment_id.to_owned(), environment_parameter)),
         }
     }
 
     fn fresh(&mut self) -> ValueId {
         self.builder.fresh_value()
+    }
+
+    fn lower_closure_body(
+        &mut self,
+        closure: &ast::ClosureExpression,
+        signature: &FunctionSignature,
+    ) -> Result<(), String> {
+        for (parameter, ty) in closure.parameters.iter().zip(&signature.parameters) {
+            let value = self.builder.parameter(ty.clone());
+            let is_view = matches!(ty, Type::Borrowed(_) | Type::Changing(_));
+            let storage_ty = self.strip_views(ty);
+            let slot = self.declare_parameter(&parameter.name.name, storage_ty.clone(), value);
+            self.record_variable(parameter.name.id, slot, storage_ty.clone());
+            if !is_view {
+                if matches!(storage_ty, Type::Function { .. }) {
+                    self.function_slots.insert(slot);
+                } else {
+                    self.configure_drops(slot, &storage_ty, true);
+                }
+            }
+        }
+        match &closure.body {
+            ast::ClosureBody::Expression(expression) => {
+                if signature.result == Type::Nothing {
+                    let _ = self.lower_expression(expression)?;
+                    self.emit_drop_scope(0);
+                    self.builder.terminate(Terminator::Return(None));
+                } else {
+                    let value = self.lower_owned_value(expression)?;
+                    self.emit_drop_scope(0);
+                    self.builder.terminate(Terminator::Return(Some(value)));
+                }
+            }
+            ast::ClosureBody::Block(block) => {
+                let falls = self.lower_block(block)?;
+                if falls {
+                    self.emit_drop_scope(0);
+                    if signature.result == Type::Nothing {
+                        self.builder.terminate(Terminator::Return(None));
+                    } else {
+                        self.builder.terminate(Terminator::Trap {
+                            message: "closure body reached end without returning".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn declare_parameter(&mut self, name: &str, ty: Type, value: ValueId) -> ValueId {
@@ -1052,6 +1463,198 @@ impl<'a> Lowerer<'a> {
             scope.locals.insert(name.to_owned(), (slot, ty));
             scope.order.push(name.to_owned());
         }
+    }
+
+    fn record_variable(&mut self, id: sushi_syntax::ast::NodeId, slot: ValueId, ty: Type) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.variables.insert(id, (slot, ty));
+        }
+    }
+
+    fn declare_variable(
+        &mut self,
+        name: &str,
+        id: sushi_syntax::ast::NodeId,
+        slot: ValueId,
+        ty: Type,
+    ) {
+        self.declare(name, slot, ty.clone());
+        self.record_variable(id, slot, ty);
+    }
+
+    fn local_by_variable(&self, variable: VariableId) -> Option<(ValueId, Type)> {
+        let target = variable.node_id();
+        for scope in self.scopes.iter().rev() {
+            if let Some(slot) = scope.variables.get(&target) {
+                return Some(slot.clone());
+            }
+        }
+        None
+    }
+
+    fn unwrap_parenthesized<'b>(&self, mut expression: &'b Expression) -> &'b Expression {
+        while let ExpressionKind::Parenthesized(inner) = &expression.kind {
+            expression = inner;
+        }
+        expression
+    }
+
+    fn lower_closure_value(
+        &mut self,
+        expression: &Expression,
+        closure: &ast::ClosureExpression,
+    ) -> Result<(ValueId, String, FunctionSignature), String> {
+        let closure_id = ClosureId(expression.id);
+        let Some(environment) = self
+            .closures
+            .environment_for_closure(&self.enclosing_symbol, closure_id)
+        else {
+            return Err(format!(
+                "missing concrete closure environment for closure {:?} in `{}`",
+                closure_id, self.enclosing_symbol
+            ));
+        };
+        let expr_ty = self.expr_type(expression)?;
+        let Some(signature) = FunctionSignature::from_function_type(&expr_ty) else {
+            return Err(format!(
+                "closure expression {:?} does not have a function type, found `{expr_ty}`",
+                closure_id
+            ));
+        };
+        if signature.parameters.iter().any(Type::contains_unresolved)
+            || signature.result.contains_unresolved()
+        {
+            return Err(format!(
+                "closure expression {:?} in `{}` has unresolved signature `{expr_ty}`",
+                closure_id, self.enclosing_symbol
+            ));
+        }
+        if closure.parameters.len() != signature.parameters.len() {
+            return Err(format!(
+                "closure expression {:?} has {} parameter(s), signature expects {}",
+                closure_id,
+                closure.parameters.len(),
+                signature.parameters.len()
+            ));
+        }
+        let environment_id = environment.environment_id.as_str().to_owned();
+        let definition_id = closure_definition_id(&environment_id);
+        let body_symbol = closure_body_symbol(&environment_id);
+        let generic_instance =
+            environment
+                .generic_instance
+                .as_ref()
+                .map(|instance| ClosureGenericInstance {
+                    canonical: instance.canonical.clone(),
+                    symbol: instance.symbol.clone(),
+                    arguments: instance.arguments.clone(),
+                    substitutions: instance.substitutions.clone(),
+                });
+        self.pending_closures
+            .entry(definition_id.clone())
+            .or_insert_with(|| PendingClosure {
+                definition_id: definition_id.clone(),
+                environment_id: environment_id.clone(),
+                body_symbol,
+                enclosing_symbol: environment.enclosing_symbol.clone(),
+                closure_id,
+                closure: closure.clone(),
+                signature: signature.clone(),
+                substitutions: self.substitutions.clone(),
+                generic_instance,
+            });
+        let env_value = self.fresh();
+        self.builder.emit(Instruction::ClosureEnvironmentCreate {
+            dest: env_value,
+            environment: environment_id,
+        });
+        for step in &environment.initialization.steps {
+            let operation = convert_closure_operation(step.operation);
+            let source = match &step.source {
+                sushi_closures::InitializationSource::Binding { variable, name, .. } => {
+                    let Some((slot, slot_ty)) = self.local_by_variable(*variable) else {
+                        return Err(format!(
+                            "closure capture `{name}` ({variable:?}) cannot be resolved to an enclosing local in `{}`",
+                            self.enclosing_symbol
+                        ));
+                    };
+                    if self.closure_slots.contains_key(&slot) {
+                        return Err(format!(
+                            "unsupported closure capture `{name}`: concrete closure slots cannot be captured into an environment"
+                        ));
+                    }
+                    if self.strip_views(&slot_ty) != self.strip_views(&step.field_type) {
+                        return Err(format!(
+                            "closure capture `{name}` has local type `{slot_ty}`, expected environment field type `{}`",
+                            step.field_type
+                        ));
+                    }
+                    let value = match operation {
+                        ClosureCaptureOperation::Copy => {
+                            let dest = self.fresh();
+                            self.builder.emit(Instruction::Load {
+                                dest,
+                                pointer: slot,
+                            });
+                            dest
+                        }
+                        ClosureCaptureOperation::Move => {
+                            let dest = self.fresh();
+                            self.builder.emit(Instruction::MoveOut {
+                                dest,
+                                pointer: slot,
+                            });
+                            self.clear_drop_flags(slot, &[]);
+                            self.mark_dead(slot, &[]);
+                            dest
+                        }
+                    };
+                    ClosureCaptureSource::Value(value)
+                }
+                sushi_closures::InitializationSource::EnclosingField {
+                    environment_id: source_env_id,
+                    field_index: source_field_index,
+                    ..
+                } => {
+                    let Some((current_env_id, current_env_param)) = &self.closure_environment
+                    else {
+                        return Err(format!(
+                            "nested closure capture `{}` requires enclosing environment `{}`",
+                            step.field_name,
+                            source_env_id.as_str()
+                        ));
+                    };
+                    if current_env_id != source_env_id.as_str() {
+                        return Err(format!(
+                            "nested closure capture `{}` expects enclosing environment `{}`, found `{current_env_id}`",
+                            step.field_name,
+                            source_env_id.as_str()
+                        ));
+                    }
+                    ClosureCaptureSource::EnclosingField {
+                        environment: *current_env_param,
+                        field_index: *source_field_index as u32,
+                    }
+                }
+            };
+            self.builder
+                .emit(Instruction::ClosureEnvironmentInitializeField {
+                    environment: env_value,
+                    field_index: step.field_index as u32,
+                    operation,
+                    source,
+                });
+        }
+        self.builder.emit(Instruction::ClosureEnvironmentFinish {
+            environment: env_value,
+        });
+        let closure_value = self.fresh();
+        self.builder.emit(Instruction::ClosureConstruct {
+            dest: closure_value,
+            definition: definition_id.clone(),
+            environment: env_value,
+        });
+        Ok((closure_value, definition_id, signature))
     }
 
     fn subst_ty(&self, ty: &Type) -> Type {
@@ -1650,6 +2253,22 @@ impl<'a> Lowerer<'a> {
         if self.is_dead(slot, &[]) {
             return;
         }
+        if self.closure_slots.contains_key(&slot) {
+            self.builder
+                .emit(Instruction::ClosureDropPlace { pointer: slot });
+            self.mark_dead(slot, &[]);
+            return;
+        }
+        if self.function_slots.contains(&slot) {
+            let value = self.fresh();
+            self.builder.emit(Instruction::MoveOut {
+                dest: value,
+                pointer: slot,
+            });
+            self.builder.emit(Instruction::FunctionValueDrop { value });
+            self.mark_dead(slot, &[]);
+            return;
+        }
         let Some(info) = self.drop_info.get(&slot).cloned() else {
             return;
         };
@@ -1851,7 +2470,7 @@ impl<'a> Lowerer<'a> {
         scrutinee_ty: &Type,
         moving: bool,
         fail_block: BlockId,
-        bindings: &mut Vec<(String, ValueId, Type, bool)>,
+        bindings: &mut Vec<(sushi_syntax::ast::NodeId, String, ValueId, Type, bool)>,
         frees: &mut Vec<ValueId>,
     ) -> Result<(), String> {
         let base = self.strip_views(scrutinee_ty);
@@ -2000,7 +2619,13 @@ impl<'a> Lowerer<'a> {
                 });
                 let owned = !matches!(binding_ty, Type::Borrowed(_) | Type::Changing(_));
                 let storage_ty = self.strip_views(&binding_ty);
-                bindings.push((identifier.name.clone(), value, storage_ty, owned));
+                bindings.push((
+                    identifier.id,
+                    identifier.name.clone(),
+                    value,
+                    storage_ty,
+                    owned,
+                ));
                 Ok(())
             }
         }
@@ -2009,6 +2634,33 @@ impl<'a> Lowerer<'a> {
     fn lower_statement(&mut self, statement: &Statement) -> Result<bool, String> {
         match &statement.kind {
             StatementKind::Remember(remember) => {
+                let unwrapped = self.unwrap_parenthesized(&remember.value);
+                if let ExpressionKind::Closure(closure) = &unwrapped.kind {
+                    let (closure_value, definition_id, signature) =
+                        self.lower_closure_value(unwrapped, closure)?;
+                    let expected_ty = signature.as_function_type();
+                    let ty = self
+                        .binding_type(&remember.name.id)
+                        .unwrap_or_else(|| expected_ty.clone());
+                    if self.strip_views(&ty) != expected_ty {
+                        return Err(format!(
+                            "closure binding `{}` has type `{ty}`, expected `{expected_ty}`",
+                            remember.name.name
+                        ));
+                    }
+                    let slot = self.fresh();
+                    self.builder.emit(Instruction::ClosureAlloca {
+                        dest: slot,
+                        definition: definition_id.clone(),
+                    });
+                    self.builder.emit(Instruction::ClosureStore {
+                        pointer: slot,
+                        value: closure_value,
+                    });
+                    self.closure_slots.insert(slot, definition_id);
+                    self.declare_variable(&remember.name.name, remember.name.id, slot, ty);
+                    return Ok(true);
+                }
                 let value = self.lower_owned_value(&remember.value)?;
                 let ty = self.binding_type(&remember.name.id).unwrap_or_else(|| {
                     self.expr_type(&remember.value).unwrap_or(Type::WholeNumber)
@@ -2023,12 +2675,53 @@ impl<'a> Lowerer<'a> {
                     value,
                 });
                 if !matches!(ty, Type::Borrowed(_) | Type::Changing(_)) {
-                    self.configure_drops(slot, &ty, true);
+                    if matches!(ty, Type::Function { .. }) {
+                        self.function_slots.insert(slot);
+                    } else {
+                        self.configure_drops(slot, &ty, true);
+                    }
                 }
-                self.declare(&remember.name.name, slot, ty);
+                self.declare_variable(&remember.name.name, remember.name.id, slot, ty);
                 Ok(true)
             }
             StatementKind::Set(set) => {
+                if let PlaceKind::Identifier(identifier) = &set.target.kind {
+                    if let Some((slot, ty)) = self.local(&identifier.name) {
+                        if let Some(expected_def) = self.closure_slots.get(&slot).cloned() {
+                            let unwrapped = self.unwrap_parenthesized(&set.value);
+                            if let ExpressionKind::Closure(closure) = &unwrapped.kind {
+                                let (closure_value, actual_def, _) =
+                                    self.lower_closure_value(unwrapped, closure)?;
+                                if actual_def != expected_def {
+                                    return Err(format!(
+                                        "cannot reassign concrete closure slot `{}` (`{expected_def}`) to a different closure `{actual_def}`",
+                                        identifier.name
+                                    ));
+                                }
+                                self.emit_drop_slot(slot, &ty);
+                                self.builder.emit(Instruction::ClosureStore {
+                                    pointer: slot,
+                                    value: closure_value,
+                                });
+                                self.mark_alive(slot, &[]);
+                                return Ok(true);
+                            }
+                            return Err(format!(
+                                "cannot assign non-closure expression to concrete closure slot `{}`",
+                                identifier.name
+                            ));
+                        }
+                        let value = self.lower_owned_value(&set.value)?;
+                        self.emit_drop_slot(slot, &ty);
+                        self.builder.emit(Instruction::Reinitialize {
+                            pointer: slot,
+                            value,
+                        });
+                        self.set_drop_flags(slot, &[]);
+                        self.mark_alive(slot, &[]);
+                        return Ok(true);
+                    }
+                }
                 let value = self.lower_owned_value(&set.value)?;
                 if matches!(&set.target.kind, PlaceKind::Index { .. }) {
                     let (pointer, element, _, _) = self.lower_place_with_info(&set.target)?;
@@ -2041,18 +2734,6 @@ impl<'a> Lowerer<'a> {
                     self.builder
                         .emit(Instruction::Reinitialize { pointer, value });
                     return Ok(true);
-                }
-                if let PlaceKind::Identifier(identifier) = &set.target.kind {
-                    if let Some((slot, ty)) = self.local(&identifier.name) {
-                        self.emit_drop_slot(slot, &ty);
-                        self.builder.emit(Instruction::Reinitialize {
-                            pointer: slot,
-                            value,
-                        });
-                        self.set_drop_flags(slot, &[]);
-                        self.mark_alive(slot, &[]);
-                        return Ok(true);
-                    }
                 }
                 let (pointer, _placed_ty, root_slot, path) =
                     self.lower_place_with_info(&set.target)?;
@@ -2246,7 +2927,7 @@ impl<'a> Lowerer<'a> {
                     let loop_depth_scope = self.scopes.len();
                     let saved_dead = self.dead_places.clone();
                     self.scopes.push(LowerScope::default());
-                    self.declare(&variable.name, slot, Type::WholeNumber);
+                    self.declare_variable(&variable.name, variable.id, slot, Type::WholeNumber);
                     self.loops
                         .push((exit_block, increment_block, loop_depth_scope));
                     let body_falls = self.lower_block(&repeat.body)?;
@@ -2359,7 +3040,7 @@ impl<'a> Lowerer<'a> {
                                 Type::Borrowed(Box::new(element.clone()))
                             }
                         });
-                    self.declare(&variable.name, element_pointer, binding_ty);
+                    self.declare_variable(&variable.name, variable.id, element_pointer, binding_ty);
                     self.loops
                         .push((exit_block, increment_block, loop_depth_scope));
                     let body_falls = self.lower_block(&repeat.body)?;
@@ -2514,8 +3195,8 @@ impl<'a> Lowerer<'a> {
                                 Type::Borrowed(Box::new(value_element.clone()))
                             }
                         });
-                    self.declare(&key.name, key_pointer, key_binding_ty);
-                    self.declare(&value.name, value_pointer, value_binding_ty);
+                    self.declare_variable(&key.name, key.id, key_pointer, key_binding_ty);
+                    self.declare_variable(&value.name, value.id, value_pointer, value_binding_ty);
                     self.loops
                         .push((exit_block, increment_block, loop_depth_scope));
                     let body_falls = self.lower_block(&repeat.body)?;
@@ -2598,10 +3279,10 @@ impl<'a> Lowerer<'a> {
                     // a failed guard must leave the scrutinee intact for later cases.
                     self.scopes.push(LowerScope::default());
                     let mut owned_bindings = Vec::new();
-                    for (name, binding_value, storage_ty, owned) in bindings {
+                    for (id, name, binding_value, storage_ty, owned) in bindings {
                         if storage_ty == Type::Nothing {
                             // Zero-sized bindings carry no storage or value.
-                            self.declare(&name, ValueId(u32::MAX), storage_ty);
+                            self.declare_variable(&name, id, ValueId(u32::MAX), storage_ty);
                             continue;
                         }
                         let slot = self.fresh();
@@ -2613,7 +3294,7 @@ impl<'a> Lowerer<'a> {
                             pointer: slot,
                             value: binding_value,
                         });
-                        self.declare(&name, slot, storage_ty.clone());
+                        self.declare_variable(&name, id, slot, storage_ty.clone());
                         if owned {
                             owned_bindings.push((slot, storage_ty));
                         }
@@ -2643,7 +3324,11 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                     for (slot, storage_ty) in &owned_bindings {
-                        self.configure_drops(*slot, storage_ty, true);
+                        if matches!(storage_ty, Type::Function { .. }) {
+                            self.function_slots.insert(*slot);
+                        } else {
+                            self.configure_drops(*slot, storage_ty, true);
+                        }
                     }
                     if inspect.moving {
                         if let Some(temp) = temp_slot {
@@ -2707,7 +3392,12 @@ impl<'a> Lowerer<'a> {
                         .unwrap_or_else(|| success_ty.clone());
                     let storage_ty = self.strip_views(&ty);
                     if storage_ty == Type::Nothing {
-                        self.declare(&binding.name, ValueId(u32::MAX), storage_ty);
+                        self.declare_variable(
+                            &binding.name,
+                            binding.id,
+                            ValueId(u32::MAX),
+                            storage_ty,
+                        );
                         return None;
                     }
                     let slot = self.fresh();
@@ -2715,8 +3405,13 @@ impl<'a> Lowerer<'a> {
                         dest: slot,
                         ty: storage_ty.clone(),
                     });
-                    self.configure_drops(slot, &storage_ty, false);
-                    self.declare(&binding.name, slot, storage_ty.clone());
+                    if matches!(storage_ty, Type::Function { .. }) {
+                        self.function_slots.insert(slot);
+                        self.mark_dead(slot, &[]);
+                    } else {
+                        self.configure_drops(slot, &storage_ty, false);
+                    }
+                    self.declare_variable(&binding.name, binding.id, slot, storage_ty.clone());
                     Some((slot, storage_ty))
                 });
                 let tag = self.fresh();
@@ -2772,7 +3467,12 @@ impl<'a> Lowerer<'a> {
                     .unwrap_or_else(|| failure_ty.clone());
                 let handler_storage = self.strip_views(&handler_ty);
                 let handler_slot = if handler_storage == Type::Nothing {
-                    self.declare(&attempt.handler.name, ValueId(u32::MAX), handler_storage);
+                    self.declare_variable(
+                        &attempt.handler.name,
+                        attempt.handler.id,
+                        ValueId(u32::MAX),
+                        handler_storage,
+                    );
                     None
                 } else {
                     let slot = self.fresh();
@@ -2784,8 +3484,17 @@ impl<'a> Lowerer<'a> {
                         pointer: slot,
                         value: failure_value,
                     });
-                    self.configure_drops(slot, &handler_storage, true);
-                    self.declare(&attempt.handler.name, slot, handler_storage.clone());
+                    if matches!(handler_storage, Type::Function { .. }) {
+                        self.function_slots.insert(slot);
+                    } else {
+                        self.configure_drops(slot, &handler_storage, true);
+                    }
+                    self.declare_variable(
+                        &attempt.handler.name,
+                        attempt.handler.id,
+                        slot,
+                        handler_storage.clone(),
+                    );
                     Some(slot)
                 };
                 let _ = handler_slot;
@@ -2895,7 +3604,7 @@ impl<'a> Lowerer<'a> {
             value: owned_element,
         });
         self.configure_drops(variable_slot, &element, true);
-        self.declare(&variable.name, variable_slot, element);
+        self.declare_variable(&variable.name, variable.id, variable_slot, element);
         let saved_dead = self.dead_places.clone();
         self.loops.push((exit_block, condition_block, outer_depth));
         let body_falls = self.lower_block(body)?;
@@ -3028,7 +3737,7 @@ impl<'a> Lowerer<'a> {
             value: owned_key,
         });
         self.configure_drops(key_slot, &key, true);
-        self.declare(&key_binding.name, key_slot, key.clone());
+        self.declare_variable(&key_binding.name, key_binding.id, key_slot, key.clone());
         let value_slot = self.fresh();
         self.builder.emit(Instruction::Alloca {
             dest: value_slot,
@@ -3039,7 +3748,12 @@ impl<'a> Lowerer<'a> {
             value: owned_value,
         });
         self.configure_drops(value_slot, &value, true);
-        self.declare(&value_binding.name, value_slot, value.clone());
+        self.declare_variable(
+            &value_binding.name,
+            value_binding.id,
+            value_slot,
+            value.clone(),
+        );
         let saved_dead = self.dead_places.clone();
         self.loops.push((exit_block, increment_block, outer_depth));
         let body_falls = self.lower_block(body)?;
@@ -3081,6 +3795,12 @@ impl<'a> Lowerer<'a> {
                 let (slot, ty) = self
                     .local(&identifier.name)
                     .ok_or_else(|| format!("unknown local `{}`", identifier.name))?;
+                if self.closure_slots.contains_key(&slot) {
+                    return Err(format!(
+                        "concrete closure slot `{}` cannot be used as an ordinary assignable place",
+                        identifier.name
+                    ));
+                }
                 Ok((slot, ty, slot, Vec::new()))
             }
             PlaceKind::This => {
@@ -3148,6 +3868,9 @@ impl<'a> Lowerer<'a> {
                 let Some((slot, ty)) = self.local(&identifier.name) else {
                     return Ok(None);
                 };
+                if self.closure_slots.contains_key(&slot) {
+                    return Ok(None);
+                }
                 Ok(Some((slot, ty, slot, Vec::new())))
             }
             ExpressionKind::This => {
@@ -3220,6 +3943,34 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_owned_value(&mut self, expression: &Expression) -> Result<ValueId, String> {
+        let unwrapped = self.unwrap_parenthesized(expression);
+        if let ExpressionKind::Identifier(identifier) = &unwrapped.kind {
+            if let Some((slot, _)) = self.local(&identifier.name) {
+                if self.closure_slots.contains_key(&slot) {
+                    let owned_closure = self.fresh();
+                    self.builder.emit(Instruction::ClosureMoveOut {
+                        dest: owned_closure,
+                        pointer: slot,
+                    });
+                    self.mark_dead(slot, &[]);
+                    let fn_value = self.fresh();
+                    self.builder.emit(Instruction::FunctionValueFromClosure {
+                        dest: fn_value,
+                        closure: owned_closure,
+                    });
+                    return Ok(fn_value);
+                }
+            }
+        }
+        if let ExpressionKind::Closure(closure) = &unwrapped.kind {
+            let (closure_value, _, _) = self.lower_closure_value(unwrapped, closure)?;
+            let fn_value = self.fresh();
+            self.builder.emit(Instruction::FunctionValueFromClosure {
+                dest: fn_value,
+                closure: closure_value,
+            });
+            return Ok(fn_value);
+        }
         if let Some((pointer, ty, root_slot, path)) = self.lower_place_expression(expression)? {
             if !self.is_copy(&ty) {
                 let dest = self.fresh();
@@ -3330,10 +4081,32 @@ impl<'a> Lowerer<'a> {
             }
             ExpressionKind::Identifier(identifier) => {
                 if let Some((slot, _)) = self.local(&identifier.name) {
+                    if self.closure_slots.contains_key(&slot) {
+                        return Err(format!(
+                            "concrete closure `{}` cannot be read as an ordinary value without moving or invoking it",
+                            identifier.name
+                        ));
+                    }
                     let dest = self.fresh();
                     self.builder.emit(Instruction::Load {
                         dest,
                         pointer: slot,
+                    });
+                    return Ok(dest);
+                }
+                if let Some(binding) = self.captures.get(&identifier.name).cloned() {
+                    let Some((_, environment)) = self.closure_environment.clone() else {
+                        return Err(format!(
+                            "closure capture `{}` has no hidden environment parameter in `{}`",
+                            identifier.name, self.enclosing_symbol
+                        ));
+                    };
+                    let dest = self.fresh();
+                    self.builder.emit(Instruction::ClosureEnvironmentReadField {
+                        dest,
+                        environment,
+                        field_index: binding.field_index,
+                        field_ty: binding.ty,
                     });
                     return Ok(dest);
                 }
@@ -3354,6 +4127,15 @@ impl<'a> Lowerer<'a> {
                     "native lowering cannot resolve identifier `{}`",
                     identifier.name
                 ))
+            }
+            ExpressionKind::Closure(closure) => {
+                let (closure_value, _, _) = self.lower_closure_value(expression, closure)?;
+                let fn_value = self.fresh();
+                self.builder.emit(Instruction::FunctionValueFromClosure {
+                    dest: fn_value,
+                    closure: closure_value,
+                });
+                Ok(fn_value)
             }
             ExpressionKind::Field { receiver, field } => {
                 if let Some((choice, tag, case_fields)) = self.resolve_choice_case_path(expression)
@@ -4244,6 +5026,117 @@ impl<'a> Lowerer<'a> {
                             self.builder.emit(Instruction::EndBorrow { borrow: token });
                         }
                         Ok(dest.unwrap_or(ValueId(u32::MAX)))
+                    }
+                    ResolvedCall::FunctionValue => {
+                        let callee_ty = self.strip_views(&self.expr_type(callee)?);
+                        let Some(signature) = FunctionSignature::from_function_type(&callee_ty)
+                        else {
+                            return Err(format!(
+                                "callable value invocation requires a function type, found `{callee_ty}`"
+                            ));
+                        };
+                        let result_type = self.expr_type(expression)?;
+                        let mut tokens = Vec::new();
+                        let mut values = Vec::new();
+                        for (index, argument) in arguments.iter().enumerate() {
+                            let parameter_ty = signature.parameters.get(index);
+                            let value = match parameter_ty {
+                                Some(Type::Borrowed(_)) => {
+                                    self.lower_view_value(&argument.value, false, &mut tokens)?
+                                }
+                                Some(Type::Changing(_)) => {
+                                    self.lower_view_value(&argument.value, true, &mut tokens)?
+                                }
+                                _ => self.lower_owned_value(&argument.value)?,
+                            };
+                            values.push(value);
+                        }
+                        let unwrapped = self.unwrap_parenthesized(callee);
+                        let dest = if result_type == Type::Nothing {
+                            None
+                        } else {
+                            Some(self.fresh())
+                        };
+                        match &unwrapped.kind {
+                            ExpressionKind::Identifier(identifier) => {
+                                if let Some((slot, _)) = self.local(&identifier.name) {
+                                    if self.closure_slots.contains_key(&slot) {
+                                        let loaded = self.fresh();
+                                        self.builder.emit(Instruction::ClosureLoad {
+                                            dest: loaded,
+                                            pointer: slot,
+                                        });
+                                        self.builder.emit(Instruction::ClosureInvoke {
+                                            dest,
+                                            closure: loaded,
+                                            arguments: values,
+                                            result: result_type,
+                                        });
+                                        for token in tokens.into_iter().rev() {
+                                            self.builder
+                                                .emit(Instruction::EndBorrow { borrow: token });
+                                        }
+                                        return Ok(dest.unwrap_or(ValueId(u32::MAX)));
+                                    }
+                                }
+                                let callable = self.lower_expression(callee)?;
+                                self.builder.emit(Instruction::FunctionValueInvoke {
+                                    dest,
+                                    callable,
+                                    arguments: values,
+                                    result: result_type,
+                                });
+                                for token in tokens.into_iter().rev() {
+                                    self.builder.emit(Instruction::EndBorrow { borrow: token });
+                                }
+                                Ok(dest.unwrap_or(ValueId(u32::MAX)))
+                            }
+                            ExpressionKind::Closure(closure) => {
+                                let (closure_value, _, _) =
+                                    self.lower_closure_value(unwrapped, closure)?;
+                                self.builder.emit(Instruction::ClosureInvoke {
+                                    dest,
+                                    closure: closure_value,
+                                    arguments: values,
+                                    result: result_type,
+                                });
+                                for token in tokens.into_iter().rev() {
+                                    self.builder.emit(Instruction::EndBorrow { borrow: token });
+                                }
+                                self.builder.emit(Instruction::ClosureDrop {
+                                    closure: closure_value,
+                                });
+                                Ok(dest.unwrap_or(ValueId(u32::MAX)))
+                            }
+                            ExpressionKind::Field { .. } | ExpressionKind::Index { .. } => {
+                                let callable = self.lower_expression(callee)?;
+                                self.builder.emit(Instruction::FunctionValueInvoke {
+                                    dest,
+                                    callable,
+                                    arguments: values,
+                                    result: result_type,
+                                });
+                                for token in tokens.into_iter().rev() {
+                                    self.builder.emit(Instruction::EndBorrow { borrow: token });
+                                }
+                                Ok(dest.unwrap_or(ValueId(u32::MAX)))
+                            }
+                            _ => {
+                                let callable = self.lower_expression(callee)?;
+                                self.builder.emit(Instruction::FunctionValueInvoke {
+                                    dest,
+                                    callable,
+                                    arguments: values,
+                                    result: result_type,
+                                });
+                                for token in tokens.into_iter().rev() {
+                                    self.builder.emit(Instruction::EndBorrow { borrow: token });
+                                }
+                                self.builder
+                                    .emit(Instruction::FunctionValueDrop { value: callable });
+                                Ok(dest.unwrap_or(ValueId(u32::MAX)))
+                            }
+                        }
                     }
                     _ => Err("this call form is not supported by the native subset yet".to_owned()),
                 }

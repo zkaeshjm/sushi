@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 
 use sushi_hir::Type;
 use sushi_ir::{
-    BinaryOp, BlockId, DataLayout, EnumLayout, Function, Instruction, Module, Terminator, UnaryOp,
-    ValueId, variants_for_type,
+    BinaryOp, BlockId, ClosureCaptureOperation, ClosureEnvironment, DataLayout, EnumLayout,
+    Function, Instruction, Module, Terminator, UnaryOp, ValueId, variants_for_type,
 };
 
 /// Mangles a Sushi symbol into a safe, injective LLVM identifier.
@@ -196,11 +196,25 @@ struct Emitter {
     structs: BTreeMap<String, Vec<Type>>,
     struct_generics: BTreeMap<String, Vec<String>>,
     enums: BTreeMap<String, EnumLayout>,
+    closure_environments: BTreeMap<String, ClosureEnvironment>,
+    closure_definitions: BTreeMap<String, sushi_ir::ClosureDefinition>,
+    closure_values: BTreeMap<ValueId, String>,
+    closure_slots: BTreeMap<ValueId, String>,
+    function_values: BTreeMap<ValueId, bool>,
+    environment_values: BTreeMap<ValueId, String>,
 }
 
 impl Emitter {
     fn llvm_type(&self, ty: &Type) -> Result<String, String> {
         llvm_type_rec(ty, &self.structs, &self.struct_generics, &self.enums)
+    }
+
+    fn closure_environment_name(&self, environment_id: &str) -> String {
+        mangle_symbol(&format!("closure_env_{environment_id}"))
+    }
+
+    fn closure_environment_id_for_value(&self, value: ValueId) -> Option<String> {
+        self.environment_values.get(&value).cloned()
     }
 
     fn current_types(&self) -> &BTreeMap<ValueId, Type> {
@@ -232,7 +246,70 @@ impl Emitter {
 
 /// Emits a complete LLVM IR program. `entry_symbol` is an optional Sushi `main`
 /// function mangled name; when present, a native C `main` wrapper is emitted.
+fn validate_closure_layouts(module: &Module) -> Result<(), String> {
+    let dl = DataLayout::x86_64_sysv();
+    for (id, environment) in &module.closure_environments {
+        if environment.environment_id != *id {
+            return Err(format!(
+                "closure environment map key `{id}` does not match embedded identity `{}`",
+                environment.environment_id
+            ));
+        }
+        if environment.layout.target != dl.target {
+            return Err(format!(
+                "closure environment `{id}` target `{}` does not match canonical target `{}`",
+                environment.layout.target, dl.target
+            ));
+        }
+        let field_types: Vec<Type> = environment
+            .fields
+            .iter()
+            .map(|field| field.ty.clone())
+            .collect();
+        let offsets = dl.struct_field_offsets(
+            &field_types,
+            &module.structs,
+            &module.struct_generics,
+            &module.enums,
+            0,
+        )?;
+        let (canonical_size, canonical_align) = dl.struct_size_align(
+            &field_types,
+            &module.structs,
+            &module.struct_generics,
+            &module.enums,
+            0,
+        )?;
+        if canonical_size != environment.layout.size || canonical_align != environment.layout.align
+        {
+            return Err(format!(
+                "closure environment `{id}` layout mismatch: SIR reports size {} align {}, canonical layout reports size {} align {}",
+                environment.layout.size, environment.layout.align, canonical_size, canonical_align
+            ));
+        }
+        for (field, (offset, size, align)) in environment.fields.iter().zip(offsets.iter().copied())
+        {
+            if field.field_index >= environment.fields.len()
+                || environment.fields[field.field_index].variable != field.variable
+            {
+                return Err(format!(
+                    "closure environment `{id}` field index {} is inconsistent",
+                    field.field_index
+                ));
+            }
+            if field.offset != offset || field.size != size || field.align != align {
+                return Err(format!(
+                    "closure environment `{id}` field `{}` layout mismatch: SIR offset {}, size {}, align {}; canonical offset {}, size {}, align {}",
+                    field.name, field.offset, field.size, field.align, offset, size, align
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn emit_module(module: &Module, entry_symbol: Option<&str>) -> Result<String, String> {
+    validate_closure_layouts(module)?;
     let mut emitter = Emitter {
         globals: Vec::new(),
         next_string: 0,
@@ -240,6 +317,12 @@ pub fn emit_module(module: &Module, entry_symbol: Option<&str>) -> Result<String
         structs: module.structs.clone(),
         struct_generics: module.struct_generics.clone(),
         enums: module.enums.clone(),
+        closure_environments: module.closure_environments.clone(),
+        closure_definitions: module.closure_definitions.clone(),
+        closure_values: BTreeMap::new(),
+        closure_slots: BTreeMap::new(),
+        function_values: BTreeMap::new(),
+        environment_values: BTreeMap::new(),
     };
     let mut functions = String::new();
     for function in &module.functions {
@@ -251,6 +334,24 @@ pub fn emit_module(module: &Module, entry_symbol: Option<&str>) -> Result<String
     // rejects everything else.
     out.push_str("target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64:64-i128:128:128-f80:128:128-n8:16:32:64-S128\"\n");
     out.push_str("target triple = \"x86_64-pc-linux-gnu\"\n\n");
+    for (id, environment) in &emitter.closure_environments {
+        let fields: Vec<String> = environment
+            .fields
+            .iter()
+            .filter(|field| field.size != 0)
+            .map(|field| emitter.llvm_type(&field.ty))
+            .collect::<Result<Vec<_>, _>>()?;
+        let body = if fields.is_empty() {
+            "{}".to_owned()
+        } else {
+            format!("{{ {} }}", fields.join(", "))
+        };
+        let name = mangle_symbol(&format!("closure_env_{id}"));
+        let _ = writeln!(out, "%{name} = type {body}");
+    }
+    if !emitter.closure_environments.is_empty() {
+        out.push('\n');
+    }
     for global in &emitter.globals {
         out.push_str(global);
         out.push('\n');
@@ -493,6 +594,50 @@ impl Emitter {
                     Instruction::MapTakeSlotValue { dest, value, .. } => {
                         types.insert(*dest, value.clone());
                     }
+                    Instruction::ClosureEnvironmentCreate { dest, .. }
+                    | Instruction::ClosureEnvironmentMove { dest, .. }
+                    | Instruction::ClosureLoad { dest, .. }
+                    | Instruction::ClosureMoveOut { dest, .. } => {
+                        types.insert(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+                    }
+                    Instruction::ClosureEnvironmentReadField { dest, field_ty, .. } => {
+                        types.insert(*dest, field_ty.clone());
+                    }
+                    Instruction::ClosureConstruct { dest, .. } => {
+                        types.insert(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+                    }
+                    Instruction::ClosureInvoke {
+                        dest: Some(dest),
+                        result,
+                        ..
+                    }
+                    | Instruction::FunctionValueInvoke {
+                        dest: Some(dest),
+                        result,
+                        ..
+                    } => {
+                        types.insert(*dest, result.clone());
+                    }
+                    Instruction::FunctionPointer { dest, .. } => {
+                        types.insert(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+                    }
+                    Instruction::FunctionValueFromPointer { dest, .. }
+                    | Instruction::FunctionValueFromClosure { dest, .. } => {
+                        types.insert(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+                    }
+                    Instruction::ClosureAlloca { dest, .. } => {
+                        types.insert(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+                    }
+                    Instruction::ClosureEnvironmentInitializeField { .. }
+                    | Instruction::ClosureEnvironmentFinish { .. }
+                    | Instruction::ClosureEnvironmentDrop { .. }
+                    | Instruction::ClosureInvoke { dest: None, .. }
+                    | Instruction::ClosureMove { .. }
+                    | Instruction::ClosureDrop { .. }
+                    | Instruction::ClosureStore { .. }
+                    | Instruction::ClosureDropPlace { .. }
+                    | Instruction::FunctionValueInvoke { dest: None, .. }
+                    | Instruction::FunctionValueDrop { .. } => {}
                     _ => {}
                 }
             }
@@ -630,15 +775,39 @@ impl Emitter {
     }
 
     fn emit_function(&mut self, function: &Function, out: &mut String) -> Result<(), String> {
+        if matches!(function.result, Type::Function { .. })
+            || function
+                .parameters
+                .iter()
+                .any(|(_, ty)| matches!(ty, Type::Function { .. }))
+        {
+            return Err(
+                "unsupported escaping closure lowering: native ABI does not yet prove closure lifetime across function-typed returns or parameters"
+                    .to_owned(),
+            );
+        }
         let mut value_types = BTreeMap::new();
         for (value, ty) in &function.parameters {
             value_types.insert(*value, ty.clone());
         }
+        if let Some(metadata) = &function.closure {
+            value_types.insert(
+                metadata.environment_parameter,
+                Type::RawPointer(Box::new(Type::Nothing)),
+            );
+            self.environment_values.insert(
+                metadata.environment_parameter,
+                metadata.environment_id.clone(),
+            );
+        }
         self.types_stack.push(value_types);
         let return_ty = self.llvm_type(&function.result)?;
         let mut parameters = String::new();
+        if let Some(metadata) = &function.closure {
+            let _ = write!(parameters, "ptr %v{}", metadata.environment_parameter.0);
+        }
         for (index, (value, ty)) in function.parameters.iter().enumerate() {
-            if index > 0 {
+            if index > 0 || function.closure.is_some() {
                 parameters.push_str(", ");
             }
             let _ = write!(parameters, "{} %v{}", self.llvm_type(ty)?, value.0);
@@ -663,6 +832,47 @@ impl Emitter {
                         }
                     }
                 }
+                for candidate in &function.blocks {
+                    for instruction in &candidate.instructions {
+                        match instruction {
+                            Instruction::ClosureEnvironmentCreate { dest, environment } => {
+                                let metadata = self
+                                    .closure_environments
+                                    .get(environment)
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "missing closure environment metadata `{environment}`"
+                                        )
+                                    })?;
+                                if matches!(
+                                    metadata.storage_policy,
+                                    sushi_ir::ClosureStoragePolicy::Deferred
+                                        | sushi_ir::ClosureStoragePolicy::Stack
+                                ) && !metadata.fields.is_empty()
+                                {
+                                    let env_name = self.closure_environment_name(environment);
+                                    let align = metadata.layout.align.max(1);
+                                    let _ = writeln!(
+                                        out,
+                                        "  %v{}_slot = alloca %{}, align {}",
+                                        dest.0, env_name, align
+                                    );
+                                }
+                                self.emit_instruction(instruction, out)?;
+                            }
+                            Instruction::ClosureAlloca { dest, .. } => {
+                                let _ = writeln!(
+                                    out,
+                                    "  %v{}_slot = alloca {{ ptr, ptr }}, align 8",
+                                    dest.0
+                                );
+                                self.emit_instruction(instruction, out)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 // Variant construction/extraction uses one typed scratch slot
                 // per instruction; allocating them up front keeps loop bodies
                 // stack-stable.
@@ -674,7 +884,12 @@ impl Emitter {
                 }
             }
             for instruction in &block.instructions {
-                if matches!(instruction, Instruction::Alloca { .. }) {
+                if matches!(
+                    instruction,
+                    Instruction::Alloca { .. }
+                        | Instruction::ClosureEnvironmentCreate { .. }
+                        | Instruction::ClosureAlloca { .. }
+                ) {
                     continue;
                 }
                 self.emit_instruction(instruction, out)?;
@@ -734,12 +949,31 @@ impl Emitter {
                 self.record(*dest, Type::Text);
             }
             Instruction::Copy { dest, source } => {
+                if self.closure_values.contains_key(source)
+                    || self.function_values.contains_key(source)
+                {
+                    let _ = writeln!(out, "  %v{} = freeze {{ ptr, ptr }} %v{}", dest.0, source.0);
+                    if let Some(definition) = self.closure_values.get(source).cloned() {
+                        self.closure_values.insert(*dest, definition);
+                    }
+                    if let Some(is_closure) = self.function_values.get(source).copied() {
+                        self.function_values.insert(*dest, is_closure);
+                    }
+                    self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+                    return Ok(());
+                }
                 let ty = self.value_ty(*source)?;
                 let llvm_ty = self.llvm_type(&ty)?;
                 let _ = writeln!(out, "  %v{} = freeze {llvm_ty} %v{}", dest.0, source.0);
                 self.record(*dest, ty);
             }
             Instruction::Alloca { dest, ty } => {
+                if matches!(ty, Type::Function { .. }) {
+                    return Err(
+                        "unsupported escaping closure lowering: function-typed closure slots cannot establish lifetime safety"
+                            .to_owned(),
+                    );
+                }
                 let llvm_ty = self.llvm_type(ty)?;
                 let _ = writeln!(out, "  %v{} = alloca {llvm_ty}", dest.0);
                 self.record(*dest, Type::RawPointer(Box::new(ty.clone())));
@@ -1771,6 +2005,495 @@ impl Emitter {
                 self.emit_load_scratch(*dest, &format!("v{}_out", dest.0), value, out)?;
             }
             Instruction::Drop { .. } => {}
+            Instruction::ClosureEnvironmentCreate { dest, environment } => {
+                let metadata = self
+                    .closure_environments
+                    .get(environment)
+                    .ok_or_else(|| format!("missing closure environment metadata `{environment}`"))?
+                    .clone();
+                if matches!(
+                    metadata.storage_policy,
+                    sushi_ir::ClosureStoragePolicy::Heap
+                ) {
+                    let _ = writeln!(
+                        out,
+                        "  %v{}_alloc = call ptr @sushi_alloc_box(i64 {}, i64 {})",
+                        dest.0,
+                        metadata.layout.size.max(1),
+                        metadata.layout.align.max(1)
+                    );
+                    let _ = writeln!(out, "  %v{} = freeze ptr %v{}_alloc", dest.0, dest.0);
+                } else if metadata.fields.is_empty() {
+                    let _ = writeln!(out, "  %v{} = freeze ptr null", dest.0);
+                } else {
+                    let env_name = self.closure_environment_name(environment);
+                    let _ = writeln!(out, "  %v{} = bitcast ptr %v{}_slot to ptr", dest.0, dest.0);
+                    let _ = writeln!(
+                        out,
+                        "; environment {environment} stack storage: %{env_name}",
+                    );
+                }
+                self.environment_values.insert(*dest, environment.clone());
+                self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+            }
+            Instruction::ClosureEnvironmentInitializeField {
+                environment,
+                field_index,
+                operation,
+                source,
+            } => {
+                let env_ty = self.value_ty(*environment).ok();
+                let _ = env_ty;
+                let environment_id = self
+                    .closure_environment_id_for_value(*environment)
+                    .ok_or_else(|| {
+                        format!(
+                            "cannot determine closure environment identity for %v{}",
+                            environment.0
+                        )
+                    })?;
+                let metadata = self
+                    .closure_environments
+                    .get(&environment_id)
+                    .ok_or_else(|| {
+                        format!("missing closure environment metadata `{environment_id}`")
+                    })?
+                    .clone();
+                let field = metadata.fields.get(*field_index as usize).ok_or_else(|| {
+                    format!("closure environment `{environment_id}` field {field_index} is missing")
+                })?;
+                let llvm_field_ty = self.llvm_type(&field.ty)?;
+                let env_name = self.closure_environment_name(&environment_id);
+                let field_ptr = format!("%v{}_env_field{}", environment.0, field_index);
+                let _ = writeln!(
+                    out,
+                    "  {field_ptr} = getelementptr inbounds %{env_name}, ptr %v{}, i32 0, i32 {}",
+                    environment.0, field.field_index
+                );
+                match source {
+                    sushi_ir::ClosureCaptureSource::Value(value) => {
+                        let value_llvm_ty = self.llvm_type(&self.value_ty(*value)?)?;
+                        if *operation == ClosureCaptureOperation::Move
+                            && value_llvm_ty != llvm_field_ty
+                        {
+                            return Err(format!(
+                                "closure move capture field type `{}` does not match source type `{value_llvm_ty}`",
+                                field.ty
+                            ));
+                        }
+                        let _ = writeln!(
+                            out,
+                            "  store {llvm_field_ty} %v{}, ptr {field_ptr}",
+                            value.0
+                        );
+                    }
+                    sushi_ir::ClosureCaptureSource::EnclosingField {
+                        environment,
+                        field_index,
+                    } => {
+                        let source_env_id = self
+                            .closure_environment_id_for_value(*environment)
+                            .ok_or_else(|| {
+                                format!(
+                                    "cannot determine nested source environment for %v{}",
+                                    environment.0
+                                )
+                            })?;
+                        let source_metadata = self
+                            .closure_environments
+                            .get(&source_env_id)
+                            .ok_or_else(|| {
+                                format!("missing nested source environment `{source_env_id}`")
+                            })?;
+                        let source_field = source_metadata
+                            .fields
+                            .get(*field_index as usize)
+                            .ok_or_else(|| {
+                                format!(
+                                    "nested source environment `{source_env_id}` field {field_index} is missing"
+                                )
+                            })?;
+                        let source_name = self.closure_environment_name(&source_env_id);
+                        let source_ptr = format!("%v{}_nested_field{}", environment.0, field_index);
+                        let _ = writeln!(
+                            out,
+                            "  {source_ptr} = getelementptr inbounds %{source_name}, ptr %v{}, i32 0, i32 {}",
+                            environment.0, source_field.field_index
+                        );
+                        let source_value =
+                            format!("%v{}_nested_value{}", environment.0, field_index);
+                        let _ = writeln!(
+                            out,
+                            "  {source_value} = load {llvm_field_ty}, ptr {source_ptr}"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "  store {llvm_field_ty} {source_value}, ptr {field_ptr}"
+                        );
+                    }
+                }
+            }
+            Instruction::ClosureEnvironmentFinish { environment } => {
+                if self
+                    .closure_environment_id_for_value(*environment)
+                    .is_none()
+                {
+                    return Err(format!(
+                        "closure environment finish references unknown environment %v{}",
+                        environment.0
+                    ));
+                }
+            }
+            Instruction::ClosureEnvironmentReadField {
+                dest,
+                environment,
+                field_index,
+                field_ty,
+            } => {
+                let environment_id = self
+                    .closure_environment_id_for_value(*environment)
+                    .ok_or_else(|| {
+                        format!(
+                            "cannot determine closure environment identity for %v{}",
+                            environment.0
+                        )
+                    })?;
+                let metadata = self
+                    .closure_environments
+                    .get(&environment_id)
+                    .ok_or_else(|| {
+                        format!("missing closure environment metadata `{environment_id}`")
+                    })?;
+                let field = metadata.fields.get(*field_index as usize).ok_or_else(|| {
+                    format!("closure environment `{environment_id}` field {field_index} is missing")
+                })?;
+                if field.ty != *field_ty {
+                    return Err(format!(
+                        "closure environment `{environment_id}` field {field_index} type mismatch"
+                    ));
+                }
+                let env_name = self.closure_environment_name(&environment_id);
+                let field_ptr = format!("%v{}_read_field{}", dest.0, field_index);
+                let _ = writeln!(
+                    out,
+                    "  {field_ptr} = getelementptr inbounds %{env_name}, ptr %v{}, i32 0, i32 {}",
+                    environment.0, field.field_index
+                );
+                let llvm_ty = self.llvm_type(field_ty)?;
+                let _ = writeln!(out, "  %v{} = load {llvm_ty}, ptr {field_ptr}", dest.0);
+                self.record(*dest, field_ty.clone());
+            }
+            Instruction::ClosureEnvironmentMove { dest, environment } => {
+                let environment_id = self
+                    .closure_environment_id_for_value(*environment)
+                    .ok_or_else(|| {
+                        format!(
+                            "cannot determine closure environment identity for %v{}",
+                            environment.0
+                        )
+                    })?;
+                let _ = writeln!(out, "  %v{} = freeze ptr %v{}", dest.0, environment.0);
+                self.environment_values.insert(*dest, environment_id);
+                self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+            }
+            Instruction::ClosureEnvironmentDrop { environment } => {
+                let environment_id = self
+                    .closure_environment_id_for_value(*environment)
+                    .ok_or_else(|| {
+                        format!(
+                            "cannot determine closure environment identity for %v{}",
+                            environment.0
+                        )
+                    })?;
+                let metadata = self
+                    .closure_environments
+                    .get(&environment_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!("missing closure environment metadata `{environment_id}`")
+                    })?;
+                if matches!(
+                    metadata.storage_policy,
+                    sushi_ir::ClosureStoragePolicy::Heap
+                ) {
+                    let _ = writeln!(out, "  call void @sushi_free_box(ptr %v{})", environment.0);
+                }
+            }
+            Instruction::ClosureConstruct {
+                dest,
+                definition,
+                environment,
+            } => {
+                let metadata = self
+                    .closure_definitions
+                    .get(definition)
+                    .cloned()
+                    .ok_or_else(|| format!("missing closure definition `{definition}`"))?;
+                let body = mangle_symbol(&metadata.body_symbol);
+                let with_code = format!("%v{}_code", dest.0);
+                let _ = writeln!(
+                    out,
+                    "  {with_code} = insertvalue {{ ptr, ptr }} zeroinitializer, ptr @{body}, 0"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %v{} = insertvalue {{ ptr, ptr }} {with_code}, ptr %v{}, 1",
+                    dest.0, environment.0
+                );
+                self.closure_values.insert(*dest, definition.clone());
+                self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+            }
+            Instruction::ClosureInvoke {
+                dest,
+                closure,
+                arguments,
+                result,
+            } => {
+                let definition = self.closure_values.get(closure).cloned().ok_or_else(|| {
+                    format!(
+                        "closure invoke value %v{} has no concrete definition",
+                        closure.0
+                    )
+                })?;
+                let metadata = self
+                    .closure_definitions
+                    .get(&definition)
+                    .cloned()
+                    .ok_or_else(|| format!("missing closure definition `{definition}`"))?;
+                let code = format!("%v{}_code", closure.0);
+                let env = format!("%v{}_env", closure.0);
+                let _ = writeln!(
+                    out,
+                    "  {code} = extractvalue {{ ptr, ptr }} %v{}, 0",
+                    closure.0
+                );
+                let _ = writeln!(
+                    out,
+                    "  {env} = extractvalue {{ ptr, ptr }} %v{}, 1",
+                    closure.0
+                );
+                let mut args = vec![format!("ptr {env}")];
+                for argument in arguments {
+                    let ty = self.value_ty(*argument)?;
+                    args.push(format!("{} %v{}", self.llvm_type(&ty)?, argument.0));
+                }
+                let return_ty = self.llvm_type(result)?;
+                let call = format!("call {return_ty} {code}({})", args.join(", "));
+                if let Some(dest) = dest {
+                    let _ = writeln!(out, "  %v{} = {call}", dest.0);
+                    self.record(*dest, result.clone());
+                } else {
+                    let _ = writeln!(out, "  {call}");
+                }
+                let _ = metadata;
+            }
+            Instruction::ClosureMove { dest, closure } => {
+                let _ = writeln!(
+                    out,
+                    "  %v{} = freeze {{ ptr, ptr }} %v{}",
+                    dest.0, closure.0
+                );
+                if let Some(definition) = self.closure_values.get(closure).cloned() {
+                    self.closure_values.insert(*dest, definition);
+                }
+                self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+            }
+            Instruction::ClosureDrop { closure } => {
+                let definition = self.closure_values.get(closure).cloned().ok_or_else(|| {
+                    format!(
+                        "closure drop value %v{} has no concrete definition",
+                        closure.0
+                    )
+                })?;
+                let metadata = self
+                    .closure_definitions
+                    .get(&definition)
+                    .ok_or_else(|| format!("missing closure definition `{definition}`"))?;
+                let env = format!("%v{}_drop_env", closure.0);
+                let _ = writeln!(
+                    out,
+                    "  {env} = extractvalue {{ ptr, ptr }} %v{}, 1",
+                    closure.0
+                );
+                let environment = self
+                    .closure_environments
+                    .get(&metadata.environment_id)
+                    .ok_or_else(|| {
+                        format!("missing closure environment `{}`", metadata.environment_id)
+                    })?;
+                if matches!(
+                    environment.storage_policy,
+                    sushi_ir::ClosureStoragePolicy::Heap
+                ) {
+                    let _ = writeln!(out, "  call void @sushi_free_box(ptr {env})");
+                }
+            }
+            Instruction::ClosureAlloca { dest, definition } => {
+                if !self.closure_definitions.contains_key(definition) {
+                    return Err(format!(
+                        "closure slot allocation references unknown definition `{definition}`"
+                    ));
+                }
+                self.closure_slots.insert(*dest, definition.clone());
+                self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+            }
+            Instruction::ClosureLoad { dest, pointer } => {
+                let definition = self.closure_slots.get(pointer).cloned().ok_or_else(|| {
+                    format!(
+                        "closure load pointer %v{} has no slot definition",
+                        pointer.0
+                    )
+                })?;
+                let _ = writeln!(
+                    out,
+                    "  %v{} = load {{ ptr, ptr }}, ptr %v{}_slot",
+                    dest.0, pointer.0
+                );
+                self.closure_values.insert(*dest, definition);
+                self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+            }
+            Instruction::ClosureStore { pointer, value } => {
+                let expected = self.closure_slots.get(pointer).cloned().ok_or_else(|| {
+                    format!(
+                        "closure store pointer %v{} has no slot definition",
+                        pointer.0
+                    )
+                })?;
+                if self.closure_values.get(value) != Some(&expected) {
+                    return Err(format!(
+                        "closure store into slot for `{expected}` has mismatched closure value"
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "  store {{ ptr, ptr }} %v{}, ptr %v{}_slot",
+                    value.0, pointer.0
+                );
+            }
+            Instruction::ClosureMoveOut { dest, pointer } => {
+                let definition = self.closure_slots.get(pointer).cloned().ok_or_else(|| {
+                    format!(
+                        "closure move-out pointer %v{} has no slot definition",
+                        pointer.0
+                    )
+                })?;
+                let _ = writeln!(
+                    out,
+                    "  %v{} = load {{ ptr, ptr }}, ptr %v{}_slot",
+                    dest.0, pointer.0
+                );
+                let _ = writeln!(
+                    out,
+                    "  store {{ ptr, ptr }} zeroinitializer, ptr %v{}_slot",
+                    pointer.0
+                );
+                self.closure_values.insert(*dest, definition);
+                self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+            }
+            Instruction::ClosureDropPlace { pointer } => {
+                let definition = self.closure_slots.get(pointer).cloned().ok_or_else(|| {
+                    format!(
+                        "closure drop pointer %v{} has no slot definition",
+                        pointer.0
+                    )
+                })?;
+                let metadata = self
+                    .closure_definitions
+                    .get(&definition)
+                    .ok_or_else(|| format!("missing closure definition `{definition}`"))?;
+                let env = format!("%v{}_place_env", pointer.0);
+                let closure = format!("%v{}_place", pointer.0);
+                let _ = writeln!(
+                    out,
+                    "  {closure} = load {{ ptr, ptr }}, ptr %v{}_slot",
+                    pointer.0
+                );
+                let _ = writeln!(out, "  {env} = extractvalue {{ ptr, ptr }} {closure}, 1");
+                let environment = self
+                    .closure_environments
+                    .get(&metadata.environment_id)
+                    .ok_or_else(|| {
+                        format!("missing closure environment `{}`", metadata.environment_id)
+                    })?;
+                if matches!(
+                    environment.storage_policy,
+                    sushi_ir::ClosureStoragePolicy::Heap
+                ) {
+                    let _ = writeln!(out, "  call void @sushi_free_box(ptr {env})");
+                }
+            }
+            Instruction::FunctionPointer { dest, symbol } => {
+                let symbol = mangle_symbol(symbol);
+                let _ = writeln!(out, "  %v{} = bitcast ptr @{symbol} to ptr", dest.0);
+                self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+            }
+            Instruction::FunctionValueFromPointer { dest, pointer } => {
+                let code = format!("%v{}_code", dest.0);
+                let _ = writeln!(
+                    out,
+                    "  {code} = insertvalue {{ ptr, ptr }} zeroinitializer, ptr %v{}, 0",
+                    pointer.0
+                );
+                let _ = writeln!(
+                    out,
+                    "  %v{} = insertvalue {{ ptr, ptr }} {code}, ptr null, 1",
+                    dest.0
+                );
+                self.function_values.insert(*dest, false);
+                self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+            }
+            Instruction::FunctionValueFromClosure { dest, closure } => {
+                let definition = self.closure_values.get(closure).cloned().ok_or_else(|| {
+                    format!(
+                        "function value conversion closure %v{} has no concrete definition",
+                        closure.0
+                    )
+                })?;
+                let _ = writeln!(
+                    out,
+                    "  %v{} = freeze {{ ptr, ptr }} %v{}",
+                    dest.0, closure.0
+                );
+                self.function_values.insert(*dest, true);
+                self.closure_values.insert(*dest, definition);
+                self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
+            }
+            Instruction::FunctionValueInvoke {
+                dest,
+                callable,
+                arguments,
+                result,
+            } => {
+                let code = format!("%v{}_fv_code", callable.0);
+                let env = format!("%v{}_fv_env", callable.0);
+                let _ = writeln!(
+                    out,
+                    "  {code} = extractvalue {{ ptr, ptr }} %v{}, 0",
+                    callable.0
+                );
+                let _ = writeln!(
+                    out,
+                    "  {env} = extractvalue {{ ptr, ptr }} %v{}, 1",
+                    callable.0
+                );
+                let mut args = Vec::new();
+                if self.function_values.get(callable).copied().unwrap_or(false) {
+                    args.push(format!("ptr {env}"));
+                }
+                for argument in arguments {
+                    let ty = self.value_ty(*argument)?;
+                    args.push(format!("{} %v{}", self.llvm_type(&ty)?, argument.0));
+                }
+                let return_ty = self.llvm_type(result)?;
+                let call = format!("call {return_ty} {code}({})", args.join(", "));
+                if let Some(dest) = dest {
+                    let _ = writeln!(out, "  %v{} = {call}", dest.0);
+                    self.record(*dest, result.clone());
+                } else {
+                    let _ = writeln!(out, "  {call}");
+                }
+            }
+            Instruction::FunctionValueDrop { .. } => {}
         }
         Ok(())
     }

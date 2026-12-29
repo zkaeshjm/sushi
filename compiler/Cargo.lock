@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "sushi-closures"
+version = "0.1.0"
+dependencies = [
+ "sushi-diagnostics",
+ "sushi-hir",
+ "sushi-ir",
+ "sushi-mono",
+ "sushi-ownership",
+ "sushi-source",
+ "sushi-syntax",
+ "sushi-types",
+]
+
+[[package]]
 name = "sushi-diagnostics"
 version = "0.1.0"
 dependencies = [
@@ -13,6 +27,7 @@ dependencies = [
 name = "sushi-driver"
 version = "0.1.0"
 dependencies = [
+ "sushi-closures",
  "sushi-diagnostics",
  "sushi-hir",
  "sushi-ir",
@@ -43,6 +58,8 @@ dependencies = [
  "sushi-diagnostics",
  "sushi-hir",
  "sushi-source",
+ "sushi-syntax",
+ "sushi-types",
 ]
 
 [[package]]
@@ -57,6 +74,7 @@ dependencies = [
 name = "sushi-lower"
 version = "0.1.0"
 dependencies = [
+ "sushi-closures",
  "sushi-hir",
  "sushi-ir",
  "sushi-mono",

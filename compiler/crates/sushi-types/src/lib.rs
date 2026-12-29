@@ -409,6 +409,192 @@ fn strip_all(ty: &Type) -> Type {
     }
 }
 
+/// Canonical structural Copy classification used by type checking, ownership
+/// analysis and closure environment generation.
+///
+/// A type is Copy when it is a primitive pointer-like value, a structural
+/// aggregate whose fields/cases are all Copy, and no `Cleanup` implementation
+/// applies to it. The classification is computed from the current module
+/// interface plus its visible imports and the prelude. Recursive nominal
+/// types are conservatively rejected as non-Copy instead of recursing forever.
+#[must_use]
+pub fn is_copy_type(
+    interface: &ModuleInterface,
+    catalog: &BTreeMap<String, ModuleInterface>,
+    ty: &Type,
+) -> bool {
+    let prelude = sushi_hir::prelude_interface();
+    let mut visiting = Vec::new();
+    is_copy_type_inner(interface, catalog, &prelude, ty, &mut visiting)
+}
+
+fn is_copy_type_inner(
+    interface: &ModuleInterface,
+    catalog: &BTreeMap<String, ModuleInterface>,
+    prelude: &ModuleInterface,
+    ty: &Type,
+    visiting: &mut Vec<Type>,
+) -> bool {
+    match ty {
+        Type::WholeNumber
+        | Type::NaturalNumber
+        | Type::SmallWholeNumber
+        | Type::Byte
+        | Type::Decimal
+        | Type::Truth
+        | Type::Nothing
+        | Type::RawPointer(_)
+        | Type::Handle(_)
+        | Type::Error => true,
+        Type::Array(inner, _) | Type::Option(inner) => {
+            is_copy_type_inner(interface, catalog, prelude, inner, visiting)
+        }
+        Type::Result(success, failure) => {
+            is_copy_type_inner(interface, catalog, prelude, success, visiting)
+                && is_copy_type_inner(interface, catalog, prelude, failure, visiting)
+        }
+        Type::Borrowed(inner) | Type::Changing(inner) => {
+            is_copy_type_inner(interface, catalog, prelude, inner, visiting)
+        }
+        Type::Named { name, arguments } => {
+            if visiting.contains(ty) {
+                return false;
+            }
+            visiting.push(ty.clone());
+            let has_cleanup = has_cleanup_implementation(interface, catalog, ty);
+            let result = if has_cleanup {
+                false
+            } else if let Some(structure) =
+                find_structure_interface(interface, catalog, prelude, name)
+            {
+                let substitutions: Vec<(String, Type)> = structure
+                    .generics
+                    .iter()
+                    .map(|generic| generic.name.clone())
+                    .zip(arguments.iter().cloned())
+                    .collect();
+                structure.fields.iter().all(|field| {
+                    is_copy_type_inner(
+                        interface,
+                        catalog,
+                        prelude,
+                        &field.ty.substitute(&substitutions),
+                        visiting,
+                    )
+                })
+            } else if let Some(choice) = find_choice_interface(interface, catalog, prelude, name) {
+                let substitutions: Vec<(String, Type)> = choice
+                    .generics
+                    .iter()
+                    .map(|generic| generic.name.clone())
+                    .zip(arguments.iter().cloned())
+                    .collect();
+                choice.cases.iter().all(|case| {
+                    case.fields.iter().all(|field| {
+                        is_copy_type_inner(
+                            interface,
+                            catalog,
+                            prelude,
+                            &field.ty.substitute(&substitutions),
+                            visiting,
+                        )
+                    })
+                })
+            } else {
+                false
+            };
+            if let Some(position) = visiting.iter().position(|candidate| candidate == ty) {
+                visiting.remove(position);
+            }
+            result
+        }
+        _ => false,
+    }
+}
+
+fn has_cleanup_implementation(
+    interface: &ModuleInterface,
+    catalog: &BTreeMap<String, ModuleInterface>,
+    ty: &Type,
+) -> bool {
+    let base = strip_all(ty);
+    let matches = |implementation: &sushi_hir::ImplementationInfo| {
+        implementation.contract == "Cleanup" && strip_all(&implementation.target) == base
+    };
+    if interface.implementations.iter().any(&matches) {
+        return true;
+    }
+    interface.imports.values().any(|import| {
+        catalog
+            .get(&import.module)
+            .is_some_and(|module| module.implementations.iter().any(&matches))
+    })
+}
+
+fn find_structure_interface(
+    interface: &ModuleInterface,
+    catalog: &BTreeMap<String, ModuleInterface>,
+    prelude: &ModuleInterface,
+    canonical: &str,
+) -> Option<sushi_hir::interface::StructureInfo> {
+    if let Some(found) = interface
+        .structures
+        .values()
+        .find(|structure| structure.canonical == canonical)
+    {
+        return Some(found.clone());
+    }
+    if let Some(found) = prelude
+        .structures
+        .values()
+        .find(|structure| structure.canonical == canonical)
+    {
+        return Some(found.clone());
+    }
+    for module in catalog.values() {
+        if let Some(found) = module
+            .structures
+            .values()
+            .find(|structure| structure.canonical == canonical)
+        {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+fn find_choice_interface(
+    interface: &ModuleInterface,
+    catalog: &BTreeMap<String, ModuleInterface>,
+    prelude: &ModuleInterface,
+    canonical: &str,
+) -> Option<sushi_hir::interface::ChoiceInfo> {
+    if let Some(found) = interface
+        .choices
+        .values()
+        .find(|choice| choice.canonical == canonical)
+    {
+        return Some(found.clone());
+    }
+    if let Some(found) = prelude
+        .choices
+        .values()
+        .find(|choice| choice.canonical == canonical)
+    {
+        return Some(found.clone());
+    }
+    for module in catalog.values() {
+        if let Some(found) = module
+            .choices
+            .values()
+            .find(|choice| choice.canonical == canonical)
+        {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
 impl TypedProgram {
     /// Returns the inferred type of an expression, place or pattern node.
     #[must_use]

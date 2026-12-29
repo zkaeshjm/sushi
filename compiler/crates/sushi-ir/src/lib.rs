@@ -6,7 +6,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use sushi_hir::Type;
 
 mod box_liveness;
+pub mod closure;
 pub mod data_layout;
+pub use closure::{
+    ClosureCaptureOperation, ClosureCaptureSource, ClosureDefinition, ClosureEnvironment,
+    ClosureEnvironmentField, ClosureEnvironmentLayout, ClosureFunctionMetadata,
+    ClosureGenericInstance, ClosureInitializationPlan, ClosureInitializationSource,
+    ClosureInitializationStep, ClosureOwnershipState, ClosureStoragePolicy, FunctionSignature,
+    SirType,
+};
 pub use data_layout::DataLayout;
 
 /// SSA value identifier within a function.
@@ -413,6 +421,70 @@ pub enum Instruction {
         key: Type,
         value: Type,
     },
+    /// Create an under-construction closure environment value.
+    ClosureEnvironmentCreate { dest: ValueId, environment: String },
+    /// Initialize one capture field of an under-construction environment.
+    ClosureEnvironmentInitializeField {
+        environment: ValueId,
+        field_index: u32,
+        operation: ClosureCaptureOperation,
+        source: ClosureCaptureSource,
+    },
+    /// Finish environment initialization after every field is initialized.
+    ClosureEnvironmentFinish { environment: ValueId },
+    /// Read one initialized capture field from a finished environment.
+    ClosureEnvironmentReadField {
+        dest: ValueId,
+        environment: ValueId,
+        field_index: u32,
+        field_ty: Type,
+    },
+    /// Move a finished environment value to a new SSA value.
+    ClosureEnvironmentMove { dest: ValueId, environment: ValueId },
+    /// Drop an environment value and its initialized fields.
+    ClosureEnvironmentDrop { environment: ValueId },
+    /// Construct a concrete closure from a finished environment.
+    ClosureConstruct {
+        dest: ValueId,
+        definition: String,
+        environment: ValueId,
+    },
+    /// Invoke a concrete closure value without consuming it.
+    ClosureInvoke {
+        dest: Option<ValueId>,
+        closure: ValueId,
+        arguments: Vec<ValueId>,
+        result: Type,
+    },
+    /// Move a concrete closure value to a new SSA value.
+    ClosureMove { dest: ValueId, closure: ValueId },
+    /// Drop a concrete closure value and its owned environment.
+    ClosureDrop { closure: ValueId },
+    /// Allocate a stack slot holding a concrete closure definition.
+    ClosureAlloca { dest: ValueId, definition: String },
+    /// Load (read) a closure from its stack slot without consuming it.
+    ClosureLoad { dest: ValueId, pointer: ValueId },
+    /// Store an owned closure value into a closure slot.
+    ClosureStore { pointer: ValueId, value: ValueId },
+    /// Move a closure out of its stack slot.
+    ClosureMoveOut { dest: ValueId, pointer: ValueId },
+    /// Drop the closure stored in a stack slot.
+    ClosureDropPlace { pointer: ValueId },
+    /// Create a concrete function pointer to a named function symbol.
+    FunctionPointer { dest: ValueId, symbol: String },
+    /// Turn a function pointer into a structural callable value.
+    FunctionValueFromPointer { dest: ValueId, pointer: ValueId },
+    /// Erase a concrete closure into a structural callable value while moving ownership.
+    FunctionValueFromClosure { dest: ValueId, closure: ValueId },
+    /// Invoke a structural callable value without consuming it.
+    FunctionValueInvoke {
+        dest: Option<ValueId>,
+        callable: ValueId,
+        arguments: Vec<ValueId>,
+        result: Type,
+    },
+    /// Drop a structural callable value.
+    FunctionValueDrop { value: ValueId },
 }
 
 /// Block terminator.
@@ -458,6 +530,8 @@ pub struct Function {
     pub entry: BlockId,
     /// Blocks.
     pub blocks: Vec<BasicBlock>,
+    /// Present when this function is a generated closure body.
+    pub closure: Option<ClosureFunctionMetadata>,
 }
 
 /// SIR module.
@@ -472,6 +546,10 @@ pub struct Module {
     pub struct_generics: BTreeMap<String, Vec<String>>,
     /// Algebraic choice layouts by canonical name.
     pub enums: BTreeMap<String, EnumLayout>,
+    /// Concrete closure environment metadata keyed by deterministic environment id.
+    pub closure_environments: BTreeMap<String, ClosureEnvironment>,
+    /// Concrete closure definitions keyed by deterministic definition id.
+    pub closure_definitions: BTreeMap<String, ClosureDefinition>,
 }
 
 /// Layout of one algebraic choice type.
@@ -563,15 +641,531 @@ impl Verification {
 pub fn verify_module(module: &Module) -> Verification {
     let mut errors = Vec::new();
     verify_layouts(module, &mut errors);
+    verify_closure_metadata(module, &mut errors);
     let mut names = BTreeSet::new();
     for function in &module.functions {
         if !names.insert(function.name.clone()) {
             errors.push(format!("duplicate function `{}`", function.name));
         }
         verify_function(function, module, &mut errors);
-        verify_ownership(function, &mut errors);
+        verify_ownership(function, module, &mut errors);
     }
     Verification { errors }
+}
+
+fn verify_closure_metadata(module: &Module, errors: &mut Vec<String>) {
+    for (id, environment) in &module.closure_environments {
+        if environment.environment_id != *id {
+            errors.push(format!(
+                "closure environment map key `{id}` does not match embedded identity `{}`",
+                environment.environment_id
+            ));
+        }
+        if environment.enclosing_symbol.is_empty() {
+            errors.push(format!(
+                "closure environment `{id}` has an empty enclosing symbol"
+            ));
+        }
+        if let Some(generic) = &environment.generic_instance {
+            if generic.symbol != environment.enclosing_symbol {
+                errors.push(format!(
+                    "closure environment `{id}` generic instance symbol `{}` does not match enclosing symbol `{}`",
+                    generic.symbol, environment.enclosing_symbol
+                ));
+            }
+            if generic.arguments.iter().any(Type::contains_unresolved)
+                || generic
+                    .substitutions
+                    .iter()
+                    .any(|(_, ty)| ty.contains_unresolved())
+            {
+                errors.push(format!(
+                    "closure environment `{id}` has unresolved generic instance types"
+                ));
+            }
+        }
+        if environment.layout.target.is_empty() {
+            errors.push(format!(
+                "closure environment `{id}` has an empty data-layout target"
+            ));
+        }
+        if environment.layout.align == 0 || !environment.layout.align.is_power_of_two() {
+            errors.push(format!(
+                "closure environment `{id}` has invalid layout alignment {}",
+                environment.layout.align
+            ));
+        } else if environment.layout.size % environment.layout.align != 0 {
+            errors.push(format!(
+                "closure environment `{id}` layout size {} is not aligned to {}",
+                environment.layout.size, environment.layout.align
+            ));
+        }
+        let mut variables = BTreeSet::new();
+        let mut previous_end = 0u64;
+        let mut required_align = 1u64;
+        for (expected_index, field) in environment.fields.iter().enumerate() {
+            if field.field_index != expected_index {
+                errors.push(format!(
+                    "closure environment `{id}` field at position {expected_index} has index {}",
+                    field.field_index
+                ));
+            }
+            if !variables.insert(field.variable) {
+                errors.push(format!(
+                    "closure environment `{id}` captures variable {:?} more than once",
+                    field.variable
+                ));
+            }
+            if field.ty.contains_unresolved() {
+                errors.push(format!(
+                    "closure environment `{id}` field {} has unresolved type `{}`",
+                    field.field_index, field.ty
+                ));
+            }
+            if contains_view(&field.ty) {
+                errors.push(format!(
+                    "closure environment `{id}` field {} has borrowed/changing type `{}`",
+                    field.field_index, field.ty
+                ));
+            }
+            check_named_arities(
+                module,
+                &field.ty,
+                &format!("closure environment `{id}` field {}", field.field_index),
+                errors,
+            );
+            if !field.requires_initialization {
+                errors.push(format!(
+                    "closure environment `{id}` field {} must require initialization",
+                    field.field_index
+                ));
+            }
+            if field.align == 0 || !field.align.is_power_of_two() {
+                errors.push(format!(
+                    "closure environment `{id}` field {} has invalid alignment {}",
+                    field.field_index, field.align
+                ));
+            } else {
+                required_align = required_align.max(field.align);
+                if field.offset % field.align != 0 {
+                    errors.push(format!(
+                        "closure environment `{id}` field {} offset {} is not aligned to {}",
+                        field.field_index, field.offset, field.align
+                    ));
+                }
+            }
+            let Some(end) = field.offset.checked_add(field.size) else {
+                errors.push(format!(
+                    "closure environment `{id}` field {} extent overflows",
+                    field.field_index
+                ));
+                continue;
+            };
+            if field.size > 0 && field.offset < previous_end {
+                errors.push(format!(
+                    "closure environment `{id}` field {} overlaps a preceding field",
+                    field.field_index
+                ));
+            }
+            if field.size > 0 {
+                previous_end = previous_end.max(end);
+            }
+        }
+        if environment.layout.align < required_align {
+            errors.push(format!(
+                "closure environment `{id}` layout alignment {} is smaller than field alignment {required_align}",
+                environment.layout.align
+            ));
+        }
+        if environment.layout.size < previous_end {
+            errors.push(format!(
+                "closure environment `{id}` layout size {} is smaller than required field extent {previous_end}",
+                environment.layout.size
+            ));
+        }
+        if environment.fields.is_empty() {
+            if environment.layout.size != 0 || environment.layout.align != 1 {
+                errors.push(format!(
+                    "empty closure environment `{id}` must have canonical size 0 and alignment 1"
+                ));
+            }
+            if environment.storage_policy != ClosureStoragePolicy::NoStorage {
+                errors.push(format!(
+                    "empty closure environment `{id}` must use NoStorage"
+                ));
+            }
+        } else if environment.storage_policy == ClosureStoragePolicy::NoStorage {
+            errors.push(format!(
+                "non-empty closure environment `{id}` cannot use NoStorage"
+            ));
+        }
+        match (&environment.parent_closure, &environment.parent_environment) {
+            (None, None) => {}
+            (Some(parent_closure), Some(parent_id)) => {
+                if parent_id == id {
+                    errors.push(format!(
+                        "closure environment `{id}` cannot be its own parent"
+                    ));
+                }
+                match module.closure_environments.get(parent_id) {
+                    Some(parent) => {
+                        if parent.closure_id != *parent_closure {
+                            errors.push(format!(
+                                "closure environment `{id}` parent closure {:?} does not match parent environment `{parent_id}` closure {:?}",
+                                parent_closure, parent.closure_id
+                            ));
+                        }
+                        if parent.enclosing_symbol != environment.enclosing_symbol {
+                            errors.push(format!(
+                                "closure environment `{id}` parent environment `{parent_id}` belongs to a different enclosing symbol"
+                            ));
+                        }
+                        if !parent.nested_environments.iter().any(|child| child == id) {
+                            errors.push(format!(
+                                "closure environment `{id}` is missing from parent `{parent_id}` nested_environments"
+                            ));
+                        }
+                    }
+                    None => errors.push(format!(
+                        "closure environment `{id}` references missing parent environment `{parent_id}`"
+                    )),
+                }
+            }
+            _ => errors.push(format!(
+                "closure environment `{id}` has mismatched parent closure/environment links"
+            )),
+        }
+        let mut seen_children = BTreeSet::new();
+        for child_id in &environment.nested_environments {
+            if !seen_children.insert(child_id.as_str()) {
+                errors.push(format!(
+                    "closure environment `{id}` lists child `{child_id}` more than once"
+                ));
+                continue;
+            }
+            if child_id == id {
+                errors.push(format!(
+                    "closure environment `{id}` cannot be its own child"
+                ));
+                continue;
+            }
+            match module.closure_environments.get(child_id) {
+                Some(child) => {
+                    if child.parent_environment.as_deref() != Some(id.as_str()) {
+                        errors.push(format!(
+                            "closure environment `{id}` lists child `{child_id}` whose parent is not `{id}`"
+                        ));
+                    }
+                }
+                None => errors.push(format!(
+                    "closure environment `{id}` lists missing child environment `{child_id}`"
+                )),
+            }
+        }
+        verify_closure_initialization_plan(module, environment, errors);
+    }
+    for (id, definition) in &module.closure_definitions {
+        if definition.definition_id != *id {
+            errors.push(format!(
+                "closure definition map key `{id}` does not match embedded identity `{}`",
+                definition.definition_id
+            ));
+        }
+        let Some(environment) = module.closure_environments.get(&definition.environment_id) else {
+            errors.push(format!(
+                "closure definition `{id}` references missing environment `{}`",
+                definition.environment_id
+            ));
+            continue;
+        };
+        if definition.source_closure_id != environment.closure_id
+            || definition.enclosing_symbol != environment.enclosing_symbol
+        {
+            errors.push(format!(
+                "closure definition `{id}` does not match its environment's closure identity or enclosing symbol"
+            ));
+        }
+        if definition
+            .signature
+            .parameters
+            .iter()
+            .any(Type::contains_unresolved)
+            || definition.signature.result.contains_unresolved()
+        {
+            errors.push(format!(
+                "closure definition `{id}` has unresolved generic signature types"
+            ));
+        }
+        for parameter in &definition.signature.parameters {
+            check_named_arities(
+                module,
+                parameter,
+                &format!("closure definition `{id}` parameter"),
+                errors,
+            );
+        }
+        check_named_arities(
+            module,
+            &definition.signature.result,
+            &format!("closure definition `{id}` result"),
+            errors,
+        );
+        if definition.body_symbol.is_empty() {
+            errors.push(format!(
+                "closure definition `{id}` has an empty body symbol"
+            ));
+        }
+    }
+    for function in &module.functions {
+        if let Some(metadata) = &function.closure {
+            let Some(definition) = module.closure_definitions.get(&metadata.definition_id) else {
+                errors.push(format!(
+                    "closure body function `{}` references missing definition `{}`",
+                    function.name, metadata.definition_id
+                ));
+                continue;
+            };
+            if definition.body_symbol != function.name {
+                errors.push(format!(
+                    "closure body function `{}` does not match definition `{}` body symbol `{}`",
+                    function.name, metadata.definition_id, definition.body_symbol
+                ));
+            }
+            if definition.environment_id != metadata.environment_id {
+                errors.push(format!(
+                    "closure body function `{}` environment `{}` does not match definition environment `{}`",
+                    function.name, metadata.environment_id, definition.environment_id
+                ));
+            }
+            if function
+                .parameters
+                .iter()
+                .any(|(value, _)| *value == metadata.environment_parameter)
+            {
+                errors.push(format!(
+                    "closure body function `{}` declares hidden environment parameter {:?} as a source parameter",
+                    function.name, metadata.environment_parameter
+                ));
+            }
+            if function.result != definition.signature.result {
+                errors.push(format!(
+                    "closure body function `{}` result `{}` does not match definition result `{}`",
+                    function.name, function.result, definition.signature.result
+                ));
+            }
+            let actual_parameters: Vec<Type> = function
+                .parameters
+                .iter()
+                .map(|(_, ty)| ty.clone())
+                .collect();
+            if actual_parameters != definition.signature.parameters {
+                errors.push(format!(
+                    "closure body function `{}` parameters {:?} do not match definition parameters {:?}",
+                    function.name, actual_parameters, definition.signature.parameters
+                ));
+            }
+        }
+    }
+    for (id, definition) in &module.closure_definitions {
+        let Some(body) = module
+            .functions
+            .iter()
+            .find(|function| function.name == definition.body_symbol)
+        else {
+            errors.push(format!(
+                "closure definition `{id}` references missing body function `{}`",
+                definition.body_symbol
+            ));
+            continue;
+        };
+        match &body.closure {
+            Some(metadata)
+                if metadata.definition_id == *id
+                    && metadata.environment_id == definition.environment_id => {}
+            _ => errors.push(format!(
+                "closure definition `{id}` body function `{}` is missing matching closure metadata",
+                definition.body_symbol
+            )),
+        }
+    }
+}
+
+fn verify_closure_initialization_plan(
+    module: &Module,
+    environment: &ClosureEnvironment,
+    errors: &mut Vec<String>,
+) {
+    let id = &environment.environment_id;
+    let plan = &environment.initialization;
+    if plan.environment_id != *id {
+        errors.push(format!(
+            "closure environment `{id}` initialization plan belongs to `{}`",
+            plan.environment_id
+        ));
+    }
+    if !plan.prefix_only {
+        errors.push(format!(
+            "closure environment `{id}` initialization plan must use prefix-only cleanup"
+        ));
+    }
+    if plan.initial_field_states.len() != environment.fields.len()
+        || plan.final_field_states.len() != environment.fields.len()
+    {
+        errors.push(format!(
+            "closure environment `{id}` initialization state vectors do not match field count"
+        ));
+    }
+    for state in &plan.initial_field_states {
+        if *state != ClosureOwnershipState::Uninitialized {
+            errors.push(format!(
+                "closure environment `{id}` field must start Uninitialized"
+            ));
+        }
+    }
+    for state in &plan.final_field_states {
+        if *state != ClosureOwnershipState::Initialized {
+            errors.push(format!(
+                "closure environment `{id}` field must end Initialized"
+            ));
+        }
+    }
+    if plan.steps.len() != environment.fields.len() {
+        errors.push(format!(
+            "closure environment `{id}` initialization plan has {} steps for {} fields",
+            plan.steps.len(),
+            environment.fields.len()
+        ));
+    }
+    let mut seen_fields = BTreeSet::new();
+    for (expected_order, step) in plan.steps.iter().enumerate() {
+        if step.order != expected_order || step.field_index != expected_order {
+            errors.push(format!(
+                "closure environment `{id}` initialization step {expected_order} is out of capture order"
+            ));
+        }
+        if !seen_fields.insert(step.field_index) {
+            errors.push(format!(
+                "closure environment `{id}` initializes field {} more than once",
+                step.field_index
+            ));
+            continue;
+        }
+        let Some(field) = environment.fields.get(step.field_index) else {
+            errors.push(format!(
+                "closure environment `{id}` initialization step references missing field {}",
+                step.field_index
+            ));
+            continue;
+        };
+        if step.field_name != field.name || step.field_type != field.ty {
+            errors.push(format!(
+                "closure environment `{id}` initialization step for field {} has mismatched name or type",
+                step.field_index
+            ));
+        }
+        let expected_operation = match field.ownership {
+            sushi_types::CaptureOwnership::Copy => ClosureCaptureOperation::Copy,
+            sushi_types::CaptureOwnership::Owned => ClosureCaptureOperation::Move,
+        };
+        if step.operation != expected_operation {
+            errors.push(format!(
+                "closure environment `{id}` initialization step for field {} uses {:?} but field ownership requires {:?}",
+                step.field_index, step.operation, expected_operation
+            ));
+        }
+        if step.field_state_before != ClosureOwnershipState::Uninitialized
+            || step.field_state_after != ClosureOwnershipState::Initialized
+        {
+            errors.push(format!(
+                "closure environment `{id}` initialization step for field {} must transition Uninitialized -> Initialized",
+                step.field_index
+            ));
+        }
+        match (&step.operation, step.source_state_before, step.source_state_after) {
+            (
+                ClosureCaptureOperation::Copy,
+                ClosureOwnershipState::Initialized,
+                ClosureOwnershipState::Initialized,
+            )
+            | (
+                ClosureCaptureOperation::Move,
+                ClosureOwnershipState::Initialized,
+                ClosureOwnershipState::Moved,
+            ) => {}
+            _ => errors.push(format!(
+                "closure environment `{id}` initialization step for field {} has invalid source ownership transition",
+                step.field_index
+            )),
+        }
+        match &step.source {
+            ClosureInitializationSource::Binding { variable, name, .. } => {
+                if *variable != field.variable || *name != field.name {
+                    errors.push(format!(
+                        "closure environment `{id}` initialization binding source for field {} does not match destination",
+                        step.field_index
+                    ));
+                }
+            }
+            ClosureInitializationSource::EnclosingField {
+                environment_id,
+                field_index,
+                ..
+            } => match module.closure_environments.get(environment_id) {
+                Some(parent) => match parent.fields.get(*field_index) {
+                    Some(parent_field) => {
+                        if parent_field.variable != field.variable
+                            || parent_field.ty != field.ty
+                        {
+                            errors.push(format!(
+                                "closure environment `{id}` enclosing-field source for field {} does not match parent field",
+                                step.field_index
+                            ));
+                        }
+                    }
+                    None => errors.push(format!(
+                        "closure environment `{id}` initialization references missing field {field_index} of `{environment_id}`"
+                    )),
+                },
+                None => errors.push(format!(
+                    "closure environment `{id}` initialization references missing enclosing environment `{environment_id}`"
+                )),
+            },
+        }
+    }
+    for index in 0..environment.fields.len() {
+        if !seen_fields.contains(&index) {
+            errors.push(format!(
+                "closure environment `{id}` initialization plan is missing field {index}"
+            ));
+        }
+    }
+}
+
+fn contains_view(ty: &Type) -> bool {
+    match ty {
+        Type::Borrowed(_) | Type::Changing(_) => true,
+        Type::List(inner)
+        | Type::Boxed(inner)
+        | Type::Option(inner)
+        | Type::Shared(inner)
+        | Type::RawPointer(inner)
+        | Type::Arena(inner)
+        | Type::Handle(inner)
+        | Type::Lock(inner)
+        | Type::ChannelSender(inner)
+        | Type::ChannelReceiver(inner)
+        | Type::ChannelPair(inner)
+        | Type::ThreadHandle(inner)
+        | Type::Array(inner, _) => contains_view(inner),
+        Type::Map(key, value) | Type::Result(key, value) => {
+            contains_view(key) || contains_view(value)
+        }
+        Type::Function { parameters, result } => {
+            parameters.iter().any(contains_view) || contains_view(result)
+        }
+        Type::Named { arguments, .. } => arguments.iter().any(contains_view),
+        _ => false,
+    }
 }
 
 fn verify_layouts(module: &Module, errors: &mut Vec<String>) {
@@ -1427,6 +2021,500 @@ fn collection_result_type(instruction: &Instruction) -> Option<(ValueId, Type)> 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn verify_closure_instruction(
+    instruction: &Instruction,
+    function: &Function,
+    block: BlockId,
+    defined: &BTreeMap<ValueId, Type>,
+    sir_values: &BTreeMap<ValueId, SirType>,
+    module: &Module,
+    errors: &mut Vec<String>,
+) -> Option<(ValueId, SirType)> {
+    let label = format!("function `{}` block {:?}", function.name, block);
+    let lookup = |value: ValueId| -> Option<SirType> {
+        sir_values
+            .get(&value)
+            .cloned()
+            .or_else(|| defined.get(&value).map(SirType::from_source_type))
+    };
+    let check_use = |value: ValueId, context: &str, errors: &mut Vec<String>| {
+        if !defined.contains_key(&value) && !sir_values.contains_key(&value) {
+            errors.push(format!(
+                "{label}: {context} uses value {:?} before definition",
+                value
+            ));
+        }
+    };
+    let expect_source =
+        |value: ValueId, expected: &Type, context: &str, errors: &mut Vec<String>| {
+            if let Some(actual) = lookup(value) {
+                if actual.source_type().as_ref() != Some(expected) {
+                    errors.push(format!(
+                        "{label}: {context} expects `{expected}`, found `{actual}`"
+                    ));
+                }
+            }
+        };
+    let expect_sir = |value: ValueId, context: &str, errors: &mut Vec<String>| -> Option<SirType> {
+        let actual = lookup(value);
+        if actual.is_none() {
+            check_use(value, context, errors);
+        }
+        actual
+    };
+    match instruction {
+        Instruction::ClosureEnvironmentCreate { dest, environment } => {
+            if !module.closure_environments.contains_key(environment) {
+                errors.push(format!(
+                    "{label}: closure environment create references unknown environment `{environment}`"
+                ));
+            }
+            return Some((*dest, SirType::Environment(environment.clone())));
+        }
+        Instruction::ClosureEnvironmentInitializeField {
+            environment,
+            field_index,
+            operation,
+            source,
+        } => {
+            let environment_ty = expect_sir(*environment, "environment capture receiver", errors)?;
+            let SirType::Environment(environment_id) = environment_ty else {
+                errors.push(format!(
+                    "{label}: closure capture initialization requires an environment value, found `{environment_ty}`"
+                ));
+                return None;
+            };
+            let Some(metadata) = module.closure_environments.get(&environment_id) else {
+                errors.push(format!(
+                    "{label}: closure capture initialization references unknown environment `{environment_id}`"
+                ));
+                return None;
+            };
+            let Some(field) = metadata.fields.get(*field_index as usize) else {
+                errors.push(format!(
+                    "{label}: closure capture initialization field {field_index} is out of range for environment `{environment_id}`"
+                ));
+                return None;
+            };
+            if field.field_index != *field_index as usize {
+                errors.push(format!(
+                    "{label}: closure capture initialization field index {field_index} does not match metadata field {}",
+                    field.field_index
+                ));
+            }
+            let expected_operation = match field.ownership {
+                sushi_types::CaptureOwnership::Copy => ClosureCaptureOperation::Copy,
+                sushi_types::CaptureOwnership::Owned => ClosureCaptureOperation::Move,
+            };
+            if *operation != expected_operation {
+                errors.push(format!(
+                    "{label}: closure capture field {field_index} expects {expected_operation:?}, found {operation:?}"
+                ));
+            }
+            match source {
+                ClosureCaptureSource::Value(value) => {
+                    check_use(*value, "closure capture source", errors);
+                    expect_source(*value, &field.ty, "closure capture source", errors);
+                    if let Some(step) = metadata.initialization.steps.get(*field_index as usize) {
+                        if matches!(
+                            step.source,
+                            ClosureInitializationSource::EnclosingField { .. }
+                        ) {
+                            errors.push(format!(
+                                "{label}: closure capture field {field_index} has an enclosing-field plan but uses a value source"
+                            ));
+                        }
+                    }
+                }
+                ClosureCaptureSource::EnclosingField {
+                    environment: source_environment,
+                    field_index: source_field_index,
+                } => {
+                    let source_ty =
+                        expect_sir(*source_environment, "enclosing environment source", errors)?;
+                    let SirType::Environment(source_id) = source_ty else {
+                        errors.push(format!(
+                            "{label}: enclosing-field capture source requires an environment, found `{source_ty}`"
+                        ));
+                        return None;
+                    };
+                    let Some(step) = metadata.initialization.steps.get(*field_index as usize)
+                    else {
+                        errors.push(format!(
+                            "{label}: closure capture initialization has no plan step for field {field_index}"
+                        ));
+                        return None;
+                    };
+                    match &step.source {
+                        ClosureInitializationSource::EnclosingField {
+                            environment_id,
+                            field_index: planned_field,
+                            ..
+                        } => {
+                            if environment_id != &source_id
+                                || *planned_field as u32 != *source_field_index
+                            {
+                                errors.push(format!(
+                                    "{label}: enclosing-field capture source `{source_id}` field {source_field_index} does not match planned source `{environment_id}` field {planned_field}"
+                                ));
+                            }
+                        }
+                        ClosureInitializationSource::Binding { .. } => {
+                            errors.push(format!(
+                                "{label}: closure capture field {field_index} has a binding plan but uses an enclosing-field source"
+                            ));
+                        }
+                    }
+                    let Some(source_metadata) = module.closure_environments.get(&source_id) else {
+                        errors.push(format!(
+                            "{label}: enclosing capture source references unknown environment `{source_id}`"
+                        ));
+                        return None;
+                    };
+                    match source_metadata.fields.get(*source_field_index as usize) {
+                        Some(source_field) if source_field.ty == field.ty => {}
+                        Some(source_field) => errors.push(format!(
+                            "{label}: enclosing capture source field {source_field_index} has type `{}`, expected `{}`",
+                            source_field.ty, field.ty
+                        )),
+                        None => errors.push(format!(
+                            "{label}: enclosing capture source field {source_field_index} is out of range for `{source_id}`"
+                        )),
+                    }
+                }
+            }
+        }
+        Instruction::ClosureEnvironmentFinish { environment }
+        | Instruction::ClosureEnvironmentDrop { environment } => {
+            let actual = expect_sir(*environment, "closure environment", errors)?;
+            if !matches!(actual, SirType::Environment(_)) {
+                errors.push(format!(
+                    "{label}: closure environment operation requires an environment value, found `{actual}`"
+                ));
+            }
+        }
+        Instruction::ClosureEnvironmentReadField {
+            dest,
+            environment,
+            field_index,
+            field_ty,
+        } => {
+            let actual = expect_sir(*environment, "closure environment field read", errors)?;
+            let SirType::Environment(environment_id) = actual else {
+                errors.push(format!(
+                    "{label}: closure environment field read requires an environment, found `{actual}`"
+                ));
+                return None;
+            };
+            check_concrete_type(module, field_ty, function, "closure field type", errors);
+            match module
+                .closure_environments
+                .get(&environment_id)
+                .and_then(|metadata| metadata.fields.get(*field_index as usize))
+            {
+                Some(field) if field.ty == *field_ty => {}
+                Some(field) => errors.push(format!(
+                    "{label}: closure environment `{environment_id}` field {field_index} has type `{}`, expected `{field_ty}`",
+                    field.ty
+                )),
+                None => errors.push(format!(
+                    "{label}: closure environment `{environment_id}` has no field {field_index}"
+                )),
+            }
+            return Some((*dest, SirType::Value(field_ty.clone())));
+        }
+        Instruction::ClosureEnvironmentMove { dest, environment } => {
+            let actual = expect_sir(*environment, "closure environment move", errors)?;
+            if !matches!(actual, SirType::Environment(_)) {
+                errors.push(format!(
+                    "{label}: closure environment move requires an environment value, found `{actual}`"
+                ));
+                return None;
+            }
+            return Some((*dest, actual));
+        }
+        Instruction::ClosureConstruct {
+            dest,
+            definition,
+            environment,
+        } => {
+            let Some(definition_metadata) = module.closure_definitions.get(definition) else {
+                errors.push(format!(
+                    "{label}: closure construct references unknown definition `{definition}`"
+                ));
+                return None;
+            };
+            let actual = expect_sir(*environment, "closure construct environment", errors)?;
+            match &actual {
+                SirType::Environment(environment_id)
+                    if environment_id == &definition_metadata.environment_id => {}
+                SirType::Environment(environment_id) => errors.push(format!(
+                    "{label}: closure construct for `{definition}` uses environment `{environment_id}`, expected `{}`",
+                    definition_metadata.environment_id
+                )),
+                _ => errors.push(format!(
+                    "{label}: closure construct requires an environment value, found `{actual}`"
+                )),
+            }
+            return Some((
+                *dest,
+                SirType::Closure {
+                    definition: definition.clone(),
+                    signature: definition_metadata.signature.clone(),
+                },
+            ));
+        }
+        Instruction::ClosureInvoke {
+            dest,
+            closure,
+            arguments,
+            result,
+        } => {
+            let actual = expect_sir(*closure, "closure invoke", errors)?;
+            let SirType::Closure {
+                definition,
+                signature,
+            } = actual
+            else {
+                errors.push(format!(
+                    "{label}: closure invoke requires a concrete closure value, found `{actual}`"
+                ));
+                return None;
+            };
+            if !module.closure_definitions.contains_key(&definition) {
+                errors.push(format!(
+                    "{label}: closure invoke references unknown definition `{definition}`"
+                ));
+            }
+            if arguments.len() != signature.parameters.len() {
+                errors.push(format!(
+                    "{label}: closure invoke of `{definition}` expects {} argument(s), found {}",
+                    signature.parameters.len(),
+                    arguments.len()
+                ));
+            }
+            for (index, (argument, expected)) in arguments
+                .iter()
+                .zip(signature.parameters.iter())
+                .enumerate()
+            {
+                check_use(*argument, "closure invoke argument", errors);
+                expect_source(
+                    *argument,
+                    expected,
+                    &format!("closure invoke argument {index}"),
+                    errors,
+                );
+            }
+            for argument in arguments.iter().skip(signature.parameters.len()) {
+                check_use(*argument, "closure invoke argument", errors);
+            }
+            if *result != signature.result {
+                errors.push(format!(
+                    "{label}: closure invoke of `{definition}` has result `{result}`, expected `{}`",
+                    signature.result
+                ));
+            }
+            if dest.is_none() && *result != Type::Nothing {
+                errors.push(format!(
+                    "{label}: closure invoke without destination returns `{result}`"
+                ));
+            }
+            return dest.map(|dest| (dest, SirType::from_source_type(result)));
+        }
+        Instruction::ClosureMove { dest, closure } => {
+            let actual = expect_sir(*closure, "closure move", errors)?;
+            if !actual.is_closure() {
+                errors.push(format!(
+                    "{label}: closure move requires a concrete closure value, found `{actual}`"
+                ));
+                return None;
+            }
+            return Some((*dest, actual));
+        }
+        Instruction::ClosureDrop { closure } => {
+            let actual = expect_sir(*closure, "closure drop", errors)?;
+            if !actual.is_closure() {
+                errors.push(format!(
+                    "{label}: closure drop requires a concrete closure value, found `{actual}`"
+                ));
+            }
+        }
+        Instruction::ClosureAlloca { dest, definition } => {
+            if !module.closure_definitions.contains_key(definition) {
+                errors.push(format!(
+                    "{label}: closure slot allocation references unknown definition `{definition}`"
+                ));
+            }
+            return Some((*dest, SirType::ClosurePointer(definition.clone())));
+        }
+        Instruction::ClosureLoad { dest, pointer } => {
+            let actual = expect_sir(*pointer, "closure load", errors)?;
+            let SirType::ClosurePointer(definition) = actual else {
+                errors.push(format!(
+                    "{label}: closure load requires a closure slot pointer, found `{actual}`"
+                ));
+                return None;
+            };
+            let Some(definition_metadata) = module.closure_definitions.get(&definition) else {
+                errors.push(format!(
+                    "{label}: closure load references unknown definition `{definition}`"
+                ));
+                return None;
+            };
+            return Some((
+                *dest,
+                SirType::Closure {
+                    definition,
+                    signature: definition_metadata.signature.clone(),
+                },
+            ));
+        }
+        Instruction::ClosureStore { pointer, value } => {
+            let pointer_ty = expect_sir(*pointer, "closure store pointer", errors)?;
+            let value_ty = expect_sir(*value, "closure store value", errors)?;
+            match (&pointer_ty, &value_ty) {
+                (SirType::ClosurePointer(expected), SirType::Closure { definition, .. })
+                    if expected == definition => {}
+                (SirType::ClosurePointer(expected), _) => errors.push(format!(
+                    "{label}: closure store into slot `{expected}` requires matching closure value, found `{value_ty}`"
+                )),
+                _ => errors.push(format!(
+                    "{label}: closure store requires a closure slot pointer, found `{pointer_ty}`"
+                )),
+            }
+        }
+        Instruction::ClosureMoveOut { dest, pointer } => {
+            let actual = expect_sir(*pointer, "closure move-out", errors)?;
+            let SirType::ClosurePointer(definition) = actual else {
+                errors.push(format!(
+                    "{label}: closure move-out requires a closure slot pointer, found `{actual}`"
+                ));
+                return None;
+            };
+            let Some(definition_metadata) = module.closure_definitions.get(&definition) else {
+                errors.push(format!(
+                    "{label}: closure move-out references unknown definition `{definition}`"
+                ));
+                return None;
+            };
+            return Some((
+                *dest,
+                SirType::Closure {
+                    definition,
+                    signature: definition_metadata.signature.clone(),
+                },
+            ));
+        }
+        Instruction::ClosureDropPlace { pointer } => {
+            let actual = expect_sir(*pointer, "closure slot drop", errors)?;
+            if !matches!(actual, SirType::ClosurePointer(_)) {
+                errors.push(format!(
+                    "{label}: closure slot drop requires a closure slot pointer, found `{actual}`"
+                ));
+            }
+        }
+        Instruction::FunctionPointer { dest, symbol } => {
+            let Some(target) = module.functions.iter().find(|item| &item.name == symbol) else {
+                errors.push(format!(
+                    "{label}: function pointer references unknown function `{symbol}`"
+                ));
+                return None;
+            };
+            if target.closure.is_some() {
+                errors.push(format!(
+                    "{label}: cannot form a plain function pointer to closure body `{symbol}`"
+                ));
+            }
+            let signature = FunctionSignature {
+                parameters: target.parameters.iter().map(|(_, ty)| ty.clone()).collect(),
+                result: target.result.clone(),
+            };
+            return Some((*dest, SirType::FunctionPointer(signature)));
+        }
+        Instruction::FunctionValueFromPointer { dest, pointer } => {
+            let actual = expect_sir(*pointer, "function value conversion", errors)?;
+            let SirType::FunctionPointer(signature) = actual else {
+                errors.push(format!(
+                    "{label}: function value conversion requires a function pointer, found `{actual}`"
+                ));
+                return None;
+            };
+            return Some((*dest, SirType::FunctionValue(signature)));
+        }
+        Instruction::FunctionValueFromClosure { dest, closure } => {
+            let actual = expect_sir(*closure, "closure function-value conversion", errors)?;
+            let SirType::Closure { signature, .. } = actual else {
+                errors.push(format!(
+                    "{label}: closure function-value conversion requires a closure, found `{actual}`"
+                ));
+                return None;
+            };
+            return Some((*dest, SirType::FunctionValue(signature)));
+        }
+        Instruction::FunctionValueInvoke {
+            dest,
+            callable,
+            arguments,
+            result,
+        } => {
+            let actual = expect_sir(*callable, "function value invoke", errors)?;
+            let SirType::FunctionValue(signature) = actual else {
+                errors.push(format!(
+                    "{label}: function value invoke requires a structural function value, found `{actual}`"
+                ));
+                return None;
+            };
+            if arguments.len() != signature.parameters.len() {
+                errors.push(format!(
+                    "{label}: function value invoke expects {} argument(s), found {}",
+                    signature.parameters.len(),
+                    arguments.len()
+                ));
+            }
+            for (index, (argument, expected)) in arguments
+                .iter()
+                .zip(signature.parameters.iter())
+                .enumerate()
+            {
+                check_use(*argument, "function value invoke argument", errors);
+                expect_source(
+                    *argument,
+                    expected,
+                    &format!("function value invoke argument {index}"),
+                    errors,
+                );
+            }
+            for argument in arguments.iter().skip(signature.parameters.len()) {
+                check_use(*argument, "function value invoke argument", errors);
+            }
+            if *result != signature.result {
+                errors.push(format!(
+                    "{label}: function value invoke has result `{result}`, expected `{}`",
+                    signature.result
+                ));
+            }
+            if dest.is_none() && *result != Type::Nothing {
+                errors.push(format!(
+                    "{label}: function value invoke without destination returns `{result}`"
+                ));
+            }
+            return dest.map(|dest| (dest, SirType::from_source_type(result)));
+        }
+        Instruction::FunctionValueDrop { value } => {
+            let actual = expect_sir(*value, "function value drop", errors)?;
+            if !matches!(actual, SirType::FunctionValue(_)) {
+                errors.push(format!(
+                    "{label}: function value drop requires a structural function value, found `{actual}`"
+                ));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
 fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String>) {
     box_liveness::verify(function, module, errors);
     if function.blocks.is_empty() {
@@ -1442,6 +2530,7 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
     }
     check_concrete_type(module, &function.result, function, "return type", errors);
     let mut defined: BTreeMap<ValueId, Type> = BTreeMap::new();
+    let mut sir_values: BTreeMap<ValueId, SirType> = BTreeMap::new();
     let mut globally_seen = BTreeSet::new();
     for (value, ty) in &function.parameters {
         if !globally_seen.insert(*value) {
@@ -1453,10 +2542,31 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
         check_concrete_type(module, ty, function, "parameter type", errors);
         defined.insert(*value, ty.clone());
     }
+    if let Some(metadata) = &function.closure {
+        if !globally_seen.insert(metadata.environment_parameter) {
+            errors.push(format!(
+                "function `{}` hidden environment parameter {:?} conflicts with a source parameter",
+                function.name, metadata.environment_parameter
+            ));
+        }
+        sir_values.insert(
+            metadata.environment_parameter,
+            SirType::Environment(metadata.environment_id.clone()),
+        );
+    }
     for block_index in block_order(function) {
         let block = &function.blocks[block_index];
         let mut local_defined = BTreeSet::new();
         for instruction in &block.instructions {
+            let closure_defined = verify_closure_instruction(
+                instruction,
+                function,
+                block.id,
+                &defined,
+                &sir_values,
+                module,
+                errors,
+            );
             verify_collection_instruction(
                 instruction,
                 function,
@@ -1924,6 +3034,26 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
                 | Instruction::MapSlotValuePtr { .. }
                 | Instruction::MapTakeSlotKey { .. }
                 | Instruction::MapTakeSlotValue { .. } => collection_result_type(instruction),
+                Instruction::ClosureEnvironmentCreate { .. }
+                | Instruction::ClosureEnvironmentInitializeField { .. }
+                | Instruction::ClosureEnvironmentFinish { .. }
+                | Instruction::ClosureEnvironmentReadField { .. }
+                | Instruction::ClosureEnvironmentMove { .. }
+                | Instruction::ClosureEnvironmentDrop { .. }
+                | Instruction::ClosureConstruct { .. }
+                | Instruction::ClosureInvoke { .. }
+                | Instruction::ClosureMove { .. }
+                | Instruction::ClosureDrop { .. }
+                | Instruction::ClosureAlloca { .. }
+                | Instruction::ClosureLoad { .. }
+                | Instruction::ClosureStore { .. }
+                | Instruction::ClosureMoveOut { .. }
+                | Instruction::ClosureDropPlace { .. }
+                | Instruction::FunctionPointer { .. }
+                | Instruction::FunctionValueFromPointer { .. }
+                | Instruction::FunctionValueFromClosure { .. }
+                | Instruction::FunctionValueInvoke { .. }
+                | Instruction::FunctionValueDrop { .. } => None,
             };
             if let Some((dest, ty)) = defined_value {
                 check_concrete_type(module, &ty, function, "defined value type", errors);
@@ -1941,17 +3071,56 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
                 }
                 defined.insert(dest, ty);
             }
+            if let Some((dest, ty)) = closure_defined {
+                if let Some(source) = ty.source_type() {
+                    check_concrete_type(
+                        module,
+                        &source,
+                        function,
+                        "defined closure value type",
+                        errors,
+                    );
+                }
+                if !globally_seen.insert(dest) {
+                    errors.push(format!(
+                        "function `{}` block {:?}: duplicate definition of value {:?}",
+                        function.name, block.id, dest
+                    ));
+                }
+                if !local_defined.insert(dest) {
+                    errors.push(format!(
+                        "function `{}` block {:?}: duplicate local definition of value {:?}",
+                        function.name, block.id, dest
+                    ));
+                }
+                if let SirType::Value(source) = &ty {
+                    defined.insert(dest, source.clone());
+                } else if let SirType::FunctionValue(signature) = &ty {
+                    defined.insert(dest, signature.as_function_type());
+                }
+                sir_values.insert(dest, ty);
+            }
         }
         match &block.terminator {
             Terminator::Return(value) => match value {
                 Some(value) => {
-                    check_use(function, block.id, *value, &defined, errors, "return");
+                    if !defined.contains_key(value) && !sir_values.contains_key(value) {
+                        check_use(function, block.id, *value, &defined, errors, "return");
+                    }
                     if let Some(ty) = defined.get(value) {
                         if ty != &function.result {
                             errors.push(format!(
                                 "function `{}` block {:?}: return type `{ty}` does not match `{}`",
                                 function.name, block.id, function.result
                             ));
+                        }
+                    } else if let Some(ty) = sir_values.get(value) {
+                        match ty.source_type() {
+                            Some(source) if source == function.result => {}
+                            _ => errors.push(format!(
+                                "function `{}` block {:?}: return value of SIR type `{ty}` does not match `{}`",
+                                function.name, block.id, function.result
+                            )),
                         }
                     }
                 }
@@ -2026,6 +3195,7 @@ impl FunctionBuilder {
                 result,
                 entry: BlockId(0),
                 blocks: Vec::new(),
+                closure: None,
             },
             next_value: 0,
             current_block: 0,
@@ -2150,6 +3320,22 @@ impl FunctionBuilder {
         dest
     }
 
+    /// Marks this function as a closure body and allocates its hidden
+    /// environment parameter SSA value.
+    pub fn closure_environment_parameter(
+        &mut self,
+        definition: impl Into<String>,
+        environment: impl Into<String>,
+    ) -> ValueId {
+        let id = self.fresh_value();
+        self.function.closure = Some(ClosureFunctionMetadata {
+            definition_id: definition.into(),
+            environment_id: environment.into(),
+            environment_parameter: id,
+        });
+        id
+    }
+
     /// Returns the completed function.
     #[must_use]
     pub fn finish(self) -> Function {
@@ -2168,10 +3354,44 @@ struct OwnPlace {
     fields: Vec<u32>,
 }
 
+const CLOSURE_BORROWED: u8 = 16;
+const ENV_OPEN: u8 = 1;
+const ENV_FINISHED: u8 = 2;
+const ENV_MOVED: u8 = 4;
+const ENV_DROPPED: u8 = 8;
+const ENV_UNAVAILABLE: u8 = 16;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct EnvOwnership {
+    phase: u8,
+    fields: Vec<u8>,
+}
+
+impl EnvOwnership {
+    fn open(field_count: usize) -> Self {
+        Self {
+            phase: ENV_OPEN,
+            fields: vec![OWN_UNINIT; field_count],
+        }
+    }
+
+    fn finished(field_count: usize) -> Self {
+        Self {
+            phase: ENV_FINISHED,
+            fields: vec![OWN_INIT; field_count],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct OwnState {
     places: BTreeMap<OwnPlace, u8>,
     borrows: BTreeMap<u32, (OwnPlace, bool)>,
+    environments: BTreeMap<u32, EnvOwnership>,
+    closures: BTreeMap<u32, u8>,
+    function_values: BTreeMap<u32, u8>,
+    closure_slots: BTreeMap<u32, u8>,
+    moved_values: BTreeMap<u32, u8>,
 }
 
 fn own_overlap(a: &OwnPlace, b: &OwnPlace) -> bool {
@@ -2210,6 +3430,55 @@ fn own_clear_descendants(state: &mut OwnState, place: &OwnPlace) {
     });
 }
 
+fn merge_value_states(left: &BTreeMap<u32, u8>, right: &BTreeMap<u32, u8>) -> BTreeMap<u32, u8> {
+    let mut keys: BTreeSet<u32> = left.keys().copied().collect();
+    keys.extend(right.keys().copied());
+    let mut merged = BTreeMap::new();
+    for key in keys {
+        let value = left.get(&key).copied().unwrap_or(0) | right.get(&key).copied().unwrap_or(0);
+        merged.insert(key, value);
+    }
+    merged
+}
+
+fn merge_environments(
+    left: &BTreeMap<u32, EnvOwnership>,
+    right: &BTreeMap<u32, EnvOwnership>,
+) -> BTreeMap<u32, EnvOwnership> {
+    let mut keys: BTreeSet<u32> = left.keys().copied().collect();
+    keys.extend(right.keys().copied());
+    let mut merged = BTreeMap::new();
+    for key in keys {
+        match (left.get(&key), right.get(&key)) {
+            (Some(a), Some(b)) => {
+                let mut phase = a.phase | b.phase;
+                let max_len = a.fields.len().max(b.fields.len());
+                let mut fields = Vec::with_capacity(max_len);
+                for index in 0..max_len {
+                    let left_field = a.fields.get(index).copied().unwrap_or(OWN_UNINIT);
+                    let right_field = b.fields.get(index).copied().unwrap_or(OWN_UNINIT);
+                    fields.push(left_field | right_field);
+                }
+                if left_field_counts_differ(a, b) {
+                    phase |= ENV_UNAVAILABLE;
+                }
+                merged.insert(key, EnvOwnership { phase, fields });
+            }
+            (Some(value), None) | (None, Some(value)) => {
+                let mut unavailable = value.clone();
+                unavailable.phase |= ENV_UNAVAILABLE;
+                merged.insert(key, unavailable);
+            }
+            (None, None) => {}
+        }
+    }
+    merged
+}
+
+fn left_field_counts_differ(left: &EnvOwnership, right: &EnvOwnership) -> bool {
+    left.fields.len() != right.fields.len()
+}
+
 fn own_merge(left: &OwnState, right: &OwnState) -> OwnState {
     let mut keys: BTreeSet<OwnPlace> = left.places.keys().cloned().collect();
     keys.extend(right.places.keys().cloned());
@@ -2222,16 +3491,25 @@ fn own_merge(left: &OwnState, right: &OwnState) -> OwnState {
     for (id, borrow) in &right.borrows {
         borrows.entry(*id).or_insert_with(|| borrow.clone());
     }
-    OwnState { places, borrows }
+    OwnState {
+        places,
+        borrows,
+        environments: merge_environments(&left.environments, &right.environments),
+        closures: merge_value_states(&left.closures, &right.closures),
+        function_values: merge_value_states(&left.function_values, &right.function_values),
+        closure_slots: merge_value_states(&left.closure_slots, &right.closure_slots),
+        moved_values: merge_value_states(&left.moved_values, &right.moved_values),
+    }
 }
 
-fn verify_ownership(function: &Function, errors: &mut Vec<String>) {
+fn verify_ownership(function: &Function, module: &Module, errors: &mut Vec<String>) {
     // Compute static pointer-to-place keys.
     let mut pointer_keys: BTreeMap<ValueId, OwnPlace> = BTreeMap::new();
+    let mut pointer_types: BTreeMap<ValueId, Type> = BTreeMap::new();
     for block in &function.blocks {
         for instruction in &block.instructions {
             match instruction {
-                Instruction::Alloca { dest, .. } => {
+                Instruction::Alloca { dest, ty } => {
                     pointer_keys.insert(
                         *dest,
                         OwnPlace {
@@ -2239,6 +3517,7 @@ fn verify_ownership(function: &Function, errors: &mut Vec<String>) {
                             fields: Vec::new(),
                         },
                     );
+                    pointer_types.insert(*dest, ty.clone());
                 }
                 Instruction::FieldPtr {
                     dest, base, index, ..
@@ -2289,10 +3568,35 @@ fn verify_ownership(function: &Function, errors: &mut Vec<String>) {
     let entry_index = block_index.get(&function.entry).copied().unwrap_or(0);
     let mut inputs: Vec<Option<OwnState>> = vec![None; block_count];
     let mut outputs: Vec<Option<OwnState>> = vec![None; block_count];
-    inputs[entry_index] = Some(OwnState::default());
+    let mut initial_state = OwnState::default();
+    for (value, ty) in &function.parameters {
+        if matches!(ty, Type::Function { .. }) {
+            initial_state.function_values.insert(value.0, OWN_INIT);
+        }
+    }
+    if let Some(metadata) = &function.closure {
+        let field_count = module
+            .closure_environments
+            .get(&metadata.environment_id)
+            .map(|environment| environment.fields.len())
+            .unwrap_or(0);
+        initial_state.environments.insert(
+            metadata.environment_parameter.0,
+            EnvOwnership::finished(field_count),
+        );
+    }
+    inputs[entry_index] = Some(initial_state);
     let mut queue = std::collections::VecDeque::new();
     queue.push_back(entry_index);
     let mut reported = BTreeSet::new();
+    macro_rules! report {
+        ($($arg:tt)*) => {{
+            let message = format!($($arg)*);
+            if reported.insert(message.clone()) {
+                errors.push(message);
+            }
+        }};
+    }
     let mut steps = 0usize;
     while let Some(index) = queue.pop_front() {
         steps += 1;
@@ -2312,7 +3616,7 @@ fn verify_ownership(function: &Function, errors: &mut Vec<String>) {
                     };
                     state.places.entry(key).or_insert(OWN_UNINIT);
                 }
-                Instruction::Reinitialize { pointer, .. } => {
+                Instruction::Reinitialize { pointer, value } => {
                     if let Some(place) = pointer_keys.get(pointer) {
                         if let Some((_, _)) = state
                             .borrows
@@ -2356,8 +3660,15 @@ fn verify_ownership(function: &Function, errors: &mut Vec<String>) {
                             own_set(&mut state, &root, OWN_INIT);
                         }
                     }
+                    if matches!(pointer_types.get(pointer), Some(Type::Function { .. })) {
+                        if let Some(function_state) = state.function_values.get(&value.0).copied() {
+                            if function_state == OWN_INIT {
+                                state.function_values.insert(value.0, OWN_MOVED);
+                            }
+                        }
+                    }
                 }
-                Instruction::MoveOut { pointer, .. } => {
+                Instruction::MoveOut { dest, pointer } => {
                     if let Some(place) = pointer_keys.get(pointer).cloned() {
                         let current = own_effective(&state, &place);
                         if current & OWN_INIT == 0 {
@@ -2415,6 +3726,11 @@ fn verify_ownership(function: &Function, errors: &mut Vec<String>) {
                             own_clear_descendants(&mut state, &place);
                         }
                         own_set(&mut state, &place, OWN_MOVED);
+                        if matches!(pointer_types.get(pointer), Some(Type::Function { .. }))
+                            && current & OWN_INIT != 0
+                        {
+                            state.function_values.insert(dest.0, OWN_INIT);
+                        }
                     }
                 }
                 Instruction::DropPlace { pointer } => {
@@ -2487,7 +3803,7 @@ fn verify_ownership(function: &Function, errors: &mut Vec<String>) {
                         }
                     }
                 }
-                Instruction::Load { pointer, .. } => {
+                Instruction::Load { dest, pointer } => {
                     if let Some(place) = pointer_keys.get(pointer) {
                         let current = own_effective(&state, place);
                         if current & OWN_INIT == 0 && current & OWN_MOVED != 0 {
@@ -2506,6 +3822,718 @@ fn verify_ownership(function: &Function, errors: &mut Vec<String>) {
                             if reported.insert(message.clone()) {
                                 errors.push(message);
                             }
+                        } else if matches!(pointer_types.get(pointer), Some(Type::Function { .. }))
+                            && current & OWN_INIT != 0
+                        {
+                            state.function_values.insert(dest.0, OWN_INIT);
+                        }
+                    }
+                }
+                Instruction::Copy { dest, source } => {
+                    if state.closures.contains_key(&source.0) {
+                        report!(
+                            "function `{}`: cannot copy closure value %v{}",
+                            function.name,
+                            source.0
+                        );
+                    }
+                    if state.environments.contains_key(&source.0) {
+                        report!(
+                            "function `{}`: cannot copy closure environment %v{}",
+                            function.name,
+                            source.0
+                        );
+                    }
+                    if state.function_values.contains_key(&source.0) {
+                        report!(
+                            "function `{}`: cannot copy function value %v{}",
+                            function.name,
+                            source.0
+                        );
+                    }
+                    if let Some(moved) = state.moved_values.get(&source.0).copied() {
+                        if moved != OWN_INIT {
+                            report!(
+                                "function `{}`: use after move of value %v{} in copy",
+                                function.name,
+                                source.0
+                            );
+                        }
+                    }
+                    let _ = dest;
+                }
+                Instruction::Drop { value } => {
+                    if state.closures.contains_key(&value.0)
+                        || state.environments.contains_key(&value.0)
+                        || state.function_values.contains_key(&value.0)
+                    {
+                        report!(
+                            "function `{}`: generic Drop cannot destroy closure or function value %v{}",
+                            function.name,
+                            value.0
+                        );
+                    }
+                }
+                Instruction::ClosureEnvironmentCreate { dest, environment } => {
+                    let field_count = module
+                        .closure_environments
+                        .get(environment)
+                        .map(|metadata| metadata.fields.len())
+                        .unwrap_or(0);
+                    if state.environments.contains_key(&dest.0) {
+                        report!(
+                            "function `{}`: duplicate environment value %v{}",
+                            function.name,
+                            dest.0
+                        );
+                    }
+                    state
+                        .environments
+                        .insert(dest.0, EnvOwnership::open(field_count));
+                }
+                Instruction::ClosureEnvironmentInitializeField {
+                    environment,
+                    field_index,
+                    operation,
+                    source,
+                } => {
+                    let Some(environment_state) = state.environments.get(&environment.0).cloned()
+                    else {
+                        report!(
+                            "function `{}`: capture initialization of unavailable environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    };
+                    let field_index = *field_index as usize;
+                    let mut valid_environment = true;
+                    if environment_state.phase == ENV_OPEN {
+                        // still open
+                    } else if environment_state.phase & ENV_FINISHED != 0
+                        && environment_state.phase & ENV_OPEN == 0
+                    {
+                        report!(
+                            "function `{}`: capture initialization of already finished environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        valid_environment = false;
+                    } else if environment_state.phase & ENV_MOVED != 0 {
+                        report!(
+                            "function `{}`: capture initialization of moved environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        valid_environment = false;
+                    } else if environment_state.phase & ENV_DROPPED != 0 {
+                        report!(
+                            "function `{}`: capture initialization of destroyed environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        valid_environment = false;
+                    } else if environment_state.phase & ENV_UNAVAILABLE != 0
+                        || environment_state.phase != ENV_OPEN
+                    {
+                        report!(
+                            "function `{}`: capture initialization of unavailable environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        valid_environment = false;
+                    }
+                    if valid_environment && field_index >= environment_state.fields.len() {
+                        report!(
+                            "function `{}`: capture field {field_index} is out of range for environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        valid_environment = false;
+                    }
+                    if valid_environment {
+                        let field_state = environment_state.fields[field_index];
+                        if field_state != OWN_UNINIT {
+                            report!(
+                                "function `{}`: duplicate initialization of capture field {field_index} in environment %v{}",
+                                function.name,
+                                environment.0
+                            );
+                            valid_environment = false;
+                        }
+                        if !environment_state.fields[..field_index]
+                            .iter()
+                            .all(|state| *state == OWN_INIT)
+                        {
+                            report!(
+                                "function `{}`: capture field {field_index} initialized out of order before earlier fields in environment %v{}",
+                                function.name,
+                                environment.0
+                            );
+                            valid_environment = false;
+                        }
+                    }
+                    match source {
+                        ClosureCaptureSource::Value(value) => {
+                            if state.closures.contains_key(&value.0)
+                                || state.environments.contains_key(&value.0)
+                                || state.closure_slots.contains_key(&value.0)
+                            {
+                                report!(
+                                    "function `{}`: capture source %v{} must be an ordinary or function value",
+                                    function.name,
+                                    value.0
+                                );
+                            } else if let Some(function_state) =
+                                state.function_values.get(&value.0).copied()
+                            {
+                                if *operation == ClosureCaptureOperation::Copy {
+                                    report!(
+                                        "function `{}`: function capture source %v{} is not Copy",
+                                        function.name,
+                                        value.0
+                                    );
+                                } else if function_state == OWN_INIT {
+                                    state.function_values.insert(value.0, OWN_MOVED);
+                                } else {
+                                    report!(
+                                        "function `{}`: use of unavailable function capture source %v{}",
+                                        function.name,
+                                        value.0
+                                    );
+                                }
+                            } else {
+                                let current = state
+                                    .moved_values
+                                    .get(&value.0)
+                                    .copied()
+                                    .unwrap_or(OWN_INIT);
+                                if current != OWN_INIT {
+                                    let reason = if current & OWN_DROPPED != 0 {
+                                        "destroyed"
+                                    } else {
+                                        "moved"
+                                    };
+                                    report!(
+                                        "function `{}`: capture source %v{} was already {reason}",
+                                        function.name,
+                                        value.0
+                                    );
+                                } else if *operation == ClosureCaptureOperation::Move {
+                                    state.moved_values.insert(value.0, OWN_MOVED);
+                                }
+                            }
+                        }
+                        ClosureCaptureSource::EnclosingField {
+                            environment: source_environment,
+                            field_index: source_field_index,
+                        } => {
+                            let source_index = *source_field_index as usize;
+                            let Some(source_state) =
+                                state.environments.get(&source_environment.0).cloned()
+                            else {
+                                report!(
+                                    "function `{}`: enclosing capture source environment %v{} is unavailable",
+                                    function.name,
+                                    source_environment.0
+                                );
+                                continue;
+                            };
+                            if source_state.phase != ENV_FINISHED {
+                                report!(
+                                    "function `{}`: enclosing capture source environment %v{} is not fully initialized",
+                                    function.name,
+                                    source_environment.0
+                                );
+                                valid_environment = false;
+                            }
+                            let source_field_state = source_state.fields.get(source_index).copied();
+                            if source_field_state != Some(OWN_INIT) {
+                                report!(
+                                    "function `{}`: enclosing capture source field {source_index} of environment %v{} is unavailable",
+                                    function.name,
+                                    source_environment.0
+                                );
+                                valid_environment = false;
+                            } else if *operation == ClosureCaptureOperation::Move {
+                                if let Some(source_env) =
+                                    state.environments.get_mut(&source_environment.0)
+                                {
+                                    if let Some(field) = source_env.fields.get_mut(source_index) {
+                                        *field = OWN_MOVED;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if valid_environment {
+                        if let Some(environment_state) = state.environments.get_mut(&environment.0)
+                        {
+                            environment_state.fields[field_index] = OWN_INIT;
+                        }
+                    }
+                }
+                Instruction::ClosureEnvironmentFinish { environment } => {
+                    let Some(environment_state) = state.environments.get(&environment.0) else {
+                        report!(
+                            "function `{}`: finish of unavailable environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    };
+                    if environment_state.phase != ENV_OPEN {
+                        report!(
+                            "function `{}`: finish of environment %v{} that is not under construction",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    }
+                    if environment_state
+                        .fields
+                        .iter()
+                        .any(|state| *state != OWN_INIT)
+                    {
+                        report!(
+                            "function `{}`: finish of partially initialized environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    }
+                    if let Some(environment_state) = state.environments.get_mut(&environment.0) {
+                        environment_state.phase = ENV_FINISHED;
+                    }
+                }
+                Instruction::ClosureEnvironmentReadField {
+                    dest,
+                    environment,
+                    field_index,
+                    field_ty,
+                } => {
+                    let Some(environment_state) = state.environments.get(&environment.0) else {
+                        report!(
+                            "function `{}`: read of unavailable environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    };
+                    if environment_state.phase != ENV_FINISHED {
+                        report!(
+                            "function `{}`: read from environment %v{} that is not finished",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    }
+                    let field_index = *field_index as usize;
+                    if environment_state.fields.get(field_index) != Some(&OWN_INIT) {
+                        report!(
+                            "function `{}`: read of unavailable capture field {field_index} from environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                    } else if matches!(field_ty, Type::Function { .. }) {
+                        state.function_values.insert(dest.0, OWN_INIT);
+                    }
+                }
+                Instruction::ClosureEnvironmentMove { dest, environment } => {
+                    let Some(mut environment_state) =
+                        state.environments.get(&environment.0).cloned()
+                    else {
+                        report!(
+                            "function `{}`: move of unavailable environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    };
+                    if environment_state.phase != ENV_FINISHED {
+                        report!(
+                            "function `{}`: move of environment %v{} that is not finished",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    }
+                    environment_state.phase = ENV_MOVED;
+                    state.environments.insert(environment.0, environment_state);
+                    let mut moved_state = state
+                        .environments
+                        .get(&environment.0)
+                        .cloned()
+                        .unwrap_or_else(|| EnvOwnership::finished(0));
+                    moved_state.phase = ENV_FINISHED;
+                    state.environments.insert(dest.0, moved_state);
+                }
+                Instruction::ClosureEnvironmentDrop { environment } => {
+                    let Some(environment_state) = state.environments.get(&environment.0).cloned()
+                    else {
+                        report!(
+                            "function `{}`: drop of unavailable environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    };
+                    if environment_state.phase == ENV_FINISHED {
+                        if let Some(environment_state) = state.environments.get_mut(&environment.0)
+                        {
+                            environment_state.phase = ENV_DROPPED;
+                        }
+                    } else if environment_state.phase & ENV_DROPPED != 0 {
+                        report!(
+                            "function `{}`: double drop of environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                    } else if environment_state.phase & ENV_MOVED != 0 {
+                        report!(
+                            "function `{}`: drop of moved environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                    } else if environment_state.phase == ENV_OPEN {
+                        report!(
+                            "function `{}`: drop of partially initialized environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                    } else {
+                        report!(
+                            "function `{}`: drop of unavailable environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                    }
+                }
+                Instruction::ClosureConstruct {
+                    dest, environment, ..
+                } => {
+                    let Some(environment_state) = state.environments.get(&environment.0).cloned()
+                    else {
+                        report!(
+                            "function `{}`: closure construction of unavailable environment %v{}",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    };
+                    if environment_state.phase != ENV_FINISHED {
+                        report!(
+                            "function `{}`: closure construction requires a finished environment, %v{} is not finished",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    }
+                    if let Some(environment_state) = state.environments.get_mut(&environment.0) {
+                        environment_state.phase = ENV_MOVED;
+                    }
+                    state.closures.insert(dest.0, OWN_INIT);
+                }
+                Instruction::ClosureInvoke {
+                    dest,
+                    closure,
+                    arguments,
+                    result,
+                } => {
+                    let Some(closure_state) = state.closures.get(&closure.0).copied() else {
+                        report!(
+                            "function `{}`: invoke of unavailable closure %v{}",
+                            function.name,
+                            closure.0
+                        );
+                        continue;
+                    };
+                    if closure_state & OWN_INIT == 0
+                        || closure_state & (OWN_MOVED | OWN_DROPPED) != 0
+                    {
+                        report!(
+                            "function `{}`: invoke of moved or destroyed closure %v{}",
+                            function.name,
+                            closure.0
+                        );
+                    }
+                    for argument in arguments {
+                        if let Some(function_state) =
+                            state.function_values.get(&argument.0).copied()
+                        {
+                            if function_state == OWN_INIT {
+                                state.function_values.insert(argument.0, OWN_MOVED);
+                            }
+                        }
+                    }
+                    if let Some(dest) = dest {
+                        if matches!(result, Type::Function { .. }) {
+                            state.function_values.insert(dest.0, OWN_INIT);
+                        }
+                    }
+                }
+                Instruction::ClosureMove { dest, closure } => {
+                    let Some(closure_state) = state.closures.get(&closure.0).copied() else {
+                        report!(
+                            "function `{}`: move of unavailable closure %v{}",
+                            function.name,
+                            closure.0
+                        );
+                        continue;
+                    };
+                    if closure_state & CLOSURE_BORROWED != 0 {
+                        report!(
+                            "function `{}`: cannot move borrowed closure %v{}",
+                            function.name,
+                            closure.0
+                        );
+                        continue;
+                    }
+                    if closure_state != OWN_INIT {
+                        report!(
+                            "function `{}`: move of already moved or destroyed closure %v{}",
+                            function.name,
+                            closure.0
+                        );
+                        continue;
+                    }
+                    state.closures.insert(closure.0, OWN_MOVED);
+                    state.closures.insert(dest.0, OWN_INIT);
+                }
+                Instruction::ClosureDrop { closure } => {
+                    let Some(closure_state) = state.closures.get(&closure.0).copied() else {
+                        report!(
+                            "function `{}`: drop of unavailable closure %v{}",
+                            function.name,
+                            closure.0
+                        );
+                        continue;
+                    };
+                    if closure_state & CLOSURE_BORROWED != 0 {
+                        report!(
+                            "function `{}`: cannot drop borrowed closure %v{}",
+                            function.name,
+                            closure.0
+                        );
+                    } else if closure_state != OWN_INIT {
+                        report!(
+                            "function `{}`: drop of moved or destroyed closure %v{}",
+                            function.name,
+                            closure.0
+                        );
+                    } else {
+                        state.closures.insert(closure.0, OWN_DROPPED);
+                    }
+                }
+                Instruction::ClosureAlloca { dest, .. } => {
+                    state.closure_slots.insert(dest.0, OWN_UNINIT);
+                }
+                Instruction::ClosureLoad { dest, pointer } => {
+                    let Some(slot_state) = state.closure_slots.get(&pointer.0).copied() else {
+                        report!(
+                            "function `{}`: load of unknown closure slot %v{}",
+                            function.name,
+                            pointer.0
+                        );
+                        continue;
+                    };
+                    if slot_state != OWN_INIT {
+                        report!(
+                            "function `{}`: load of uninitialized or unavailable closure slot %v{}",
+                            function.name,
+                            pointer.0
+                        );
+                        continue;
+                    }
+                    state.closures.insert(dest.0, OWN_INIT | CLOSURE_BORROWED);
+                }
+                Instruction::ClosureStore { pointer, value } => {
+                    let Some(slot_state) = state.closure_slots.get(&pointer.0).copied() else {
+                        report!(
+                            "function `{}`: store to unknown closure slot %v{}",
+                            function.name,
+                            pointer.0
+                        );
+                        continue;
+                    };
+                    if slot_state == OWN_INIT {
+                        report!(
+                            "function `{}`: overwrite of initialized closure slot %v{}",
+                            function.name,
+                            pointer.0
+                        );
+                        continue;
+                    }
+                    let Some(value_state) = state.closures.get(&value.0).copied() else {
+                        report!(
+                            "function `{}`: store of unavailable closure %v{}",
+                            function.name,
+                            value.0
+                        );
+                        continue;
+                    };
+                    if value_state != OWN_INIT {
+                        report!(
+                            "function `{}`: store of borrowed, moved, or destroyed closure %v{}",
+                            function.name,
+                            value.0
+                        );
+                        continue;
+                    }
+                    state.closures.insert(value.0, OWN_MOVED);
+                    state.closure_slots.insert(pointer.0, OWN_INIT);
+                }
+                Instruction::ClosureMoveOut { dest, pointer } => {
+                    let Some(slot_state) = state.closure_slots.get(&pointer.0).copied() else {
+                        report!(
+                            "function `{}`: move-out of unknown closure slot %v{}",
+                            function.name,
+                            pointer.0
+                        );
+                        continue;
+                    };
+                    if slot_state != OWN_INIT {
+                        report!(
+                            "function `{}`: move-out of uninitialized or unavailable closure slot %v{}",
+                            function.name,
+                            pointer.0
+                        );
+                        continue;
+                    }
+                    state.closure_slots.insert(pointer.0, OWN_MOVED);
+                    state.closures.insert(dest.0, OWN_INIT);
+                }
+                Instruction::ClosureDropPlace { pointer } => {
+                    let Some(slot_state) = state.closure_slots.get(&pointer.0).copied() else {
+                        report!(
+                            "function `{}`: drop of unknown closure slot %v{}",
+                            function.name,
+                            pointer.0
+                        );
+                        continue;
+                    };
+                    if slot_state != OWN_INIT {
+                        report!(
+                            "function `{}`: invalid or duplicate drop of closure slot %v{}",
+                            function.name,
+                            pointer.0
+                        );
+                        continue;
+                    }
+                    state.closure_slots.insert(pointer.0, OWN_DROPPED);
+                }
+                Instruction::FunctionValueFromPointer { dest, .. } => {
+                    state.function_values.insert(dest.0, OWN_INIT);
+                }
+                Instruction::FunctionValueFromClosure { dest, closure } => {
+                    let Some(closure_state) = state.closures.get(&closure.0).copied() else {
+                        report!(
+                            "function `{}`: function-value conversion of unavailable closure %v{}",
+                            function.name,
+                            closure.0
+                        );
+                        continue;
+                    };
+                    if closure_state != OWN_INIT {
+                        report!(
+                            "function `{}`: function-value conversion of borrowed, moved, or destroyed closure %v{}",
+                            function.name,
+                            closure.0
+                        );
+                        continue;
+                    }
+                    state.closures.insert(closure.0, OWN_MOVED);
+                    state.function_values.insert(dest.0, OWN_INIT);
+                }
+                Instruction::FunctionValueInvoke {
+                    dest,
+                    callable,
+                    arguments,
+                    result,
+                } => {
+                    let Some(callable_state) = state.function_values.get(&callable.0).copied()
+                    else {
+                        report!(
+                            "function `{}`: invoke of unavailable function value %v{}",
+                            function.name,
+                            callable.0
+                        );
+                        continue;
+                    };
+                    if callable_state != OWN_INIT {
+                        report!(
+                            "function `{}`: invoke of moved or destroyed function value %v{}",
+                            function.name,
+                            callable.0
+                        );
+                    }
+                    for argument in arguments {
+                        if let Some(function_state) =
+                            state.function_values.get(&argument.0).copied()
+                        {
+                            if function_state == OWN_INIT {
+                                state.function_values.insert(argument.0, OWN_MOVED);
+                            }
+                        }
+                    }
+                    if let Some(dest) = dest {
+                        if matches!(result, Type::Function { .. }) {
+                            state.function_values.insert(dest.0, OWN_INIT);
+                        }
+                    }
+                }
+                Instruction::FunctionValueDrop { value } => {
+                    let Some(function_state) = state.function_values.get(&value.0).copied() else {
+                        report!(
+                            "function `{}`: drop of unavailable function value %v{}",
+                            function.name,
+                            value.0
+                        );
+                        continue;
+                    };
+                    if function_state != OWN_INIT {
+                        report!(
+                            "function `{}`: drop of moved or destroyed function value %v{}",
+                            function.name,
+                            value.0
+                        );
+                    } else {
+                        state.function_values.insert(value.0, OWN_DROPPED);
+                    }
+                }
+                Instruction::Store { pointer, value } => {
+                    if matches!(pointer_types.get(pointer), Some(Type::Function { .. })) {
+                        if let Some(function_state) = state.function_values.get(&value.0).copied() {
+                            if function_state == OWN_INIT {
+                                state.function_values.insert(value.0, OWN_MOVED);
+                            }
+                        }
+                    }
+                }
+                Instruction::VariantField { dest, field_ty, .. } => {
+                    if matches!(field_ty, Type::Function { .. }) {
+                        state.function_values.insert(dest.0, OWN_INIT);
+                    }
+                }
+                Instruction::FunctionPointer { .. } => {}
+                Instruction::Call {
+                    dest,
+                    arguments,
+                    result,
+                    ..
+                } => {
+                    for argument in arguments {
+                        if let Some(function_state) =
+                            state.function_values.get(&argument.0).copied()
+                        {
+                            if function_state == OWN_INIT {
+                                state.function_values.insert(argument.0, OWN_MOVED);
+                            }
+                        }
+                    }
+                    if let Some(dest) = dest {
+                        if matches!(result, Type::Function { .. }) {
+                            state.function_values.insert(dest.0, OWN_INIT);
                         }
                     }
                 }

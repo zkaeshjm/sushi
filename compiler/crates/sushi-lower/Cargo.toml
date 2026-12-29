@@ -13,6 +13,7 @@ sushi-ir = { path = "../sushi-ir" }
 sushi-syntax.workspace = true
 sushi-types.workspace = true
 sushi-mono = { path = "../sushi-mono" }
+sushi-closures = { path = "../sushi-closures" }
 
 [lints]
 workspace = true

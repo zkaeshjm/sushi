@@ -16,7 +16,7 @@ use sushi_syntax::ast::{
     self, Argument, Block, ClosureBody, Expression, ExpressionKind, Pattern, PatternKind, Place,
     PlaceKind, RepeatClause, Statement, StatementKind,
 };
-use sushi_types::{ResolvedCall, TypedProgram};
+use sushi_types::{ResolvedCall, TypedProgram, is_copy_type};
 
 const INIT: u8 = 1;
 const UNINIT: u8 = 2;
@@ -489,44 +489,7 @@ impl<'a> Analyzer<'a> {
     }
 
     fn is_copy(&self, ty: &Type) -> bool {
-        match ty {
-            Type::WholeNumber
-            | Type::NaturalNumber
-            | Type::SmallWholeNumber
-            | Type::Byte
-            | Type::Decimal
-            | Type::Truth
-            | Type::Nothing
-            | Type::RawPointer(_)
-            | Type::Handle(_)
-            | Type::Error => true,
-            Type::Array(inner, _)
-            | Type::Option(inner)
-            | Type::Borrowed(inner)
-            | Type::Changing(inner) => self.is_copy(inner),
-            Type::Result(a, b) => self.is_copy(a) && self.is_copy(b),
-            Type::Named { name, arguments } => {
-                if self.interface.implementations.iter().any(|implementation| {
-                    implementation.contract == "Cleanup" && implementation.target == *ty
-                }) {
-                    return false;
-                }
-                let Some(structure) = self.find_structure(name) else {
-                    return false;
-                };
-                let substitutions: Vec<(String, Type)> = structure
-                    .generics
-                    .iter()
-                    .map(|generic| generic.name.clone())
-                    .zip(arguments.iter().cloned())
-                    .collect();
-                structure
-                    .fields
-                    .iter()
-                    .all(|field| self.is_copy(&field.ty.substitute(&substitutions)))
-            }
-            _ => false,
-        }
+        is_copy_type(self.interface, &self.catalog, ty)
     }
 
     fn find_function(&self, canonical: &str) -> Option<sushi_hir::FunctionInfo> {
@@ -2510,25 +2473,42 @@ fn collect_bound_expr_public(expression: &Expression, bound: &mut BTreeSet<Strin
                 }
             }
         }
-        ExpressionKind::Call { arguments, .. } => {
+        ExpressionKind::Call { callee, arguments } => {
+            collect_bound_expr_public(callee, bound);
             for argument in arguments {
                 collect_bound_expr_public(&argument.value, bound);
             }
         }
-        ExpressionKind::Field { receiver, .. } | ExpressionKind::Index { receiver, .. } => {
+        ExpressionKind::Field { receiver, .. } => collect_bound_expr_public(receiver, bound),
+        ExpressionKind::Index { receiver, index } => {
             collect_bound_expr_public(receiver, bound);
-            if let ExpressionKind::Index { index, .. } = &expression.kind {
-                collect_bound_expr_public(index, bound);
-            }
+            collect_bound_expr_public(index, bound);
         }
         ExpressionKind::Unary { operand, .. } => collect_bound_expr_public(operand, bound),
         ExpressionKind::Binary { left, right, .. } => {
             collect_bound_expr_public(left, bound);
             collect_bound_expr_public(right, bound);
         }
-        ExpressionKind::Load { value, .. } => collect_bound_expr_public(value, bound),
-        ExpressionKind::Convert { value, .. } => collect_bound_expr_public(value, bound),
-        _ => {}
+        ExpressionKind::Load { value, .. } | ExpressionKind::Convert { value, .. } => {
+            collect_bound_expr_public(value, bound)
+        }
+        ExpressionKind::AddressOf(place) => collect_bound_place_public(place, bound),
+        ExpressionKind::Missing
+        | ExpressionKind::Literal(_)
+        | ExpressionKind::This
+        | ExpressionKind::Identifier(_)
+        | ExpressionKind::NullPointer { .. } => {}
+    }
+}
+
+fn collect_bound_place_public(place: &Place, bound: &mut BTreeSet<String>) {
+    match &place.kind {
+        PlaceKind::Field { base, .. } => collect_bound_place_public(base, bound),
+        PlaceKind::Index { base, index } => {
+            collect_bound_place_public(base, bound);
+            collect_bound_expr_public(index, bound);
+        }
+        PlaceKind::Missing | PlaceKind::This | PlaceKind::Identifier(_) => {}
     }
 }
 
@@ -2539,7 +2519,10 @@ fn collect_bound_block_public(block: &Block, bound: &mut BTreeSet<String>) {
                 bound.insert(remember.name.name.clone());
                 collect_bound_expr_public(&remember.value, bound);
             }
-            StatementKind::Set(set) => collect_bound_expr_public(&set.value, bound),
+            StatementKind::Set(set) => {
+                collect_bound_place_public(&set.target, bound);
+                collect_bound_expr_public(&set.value, bound);
+            }
             StatementKind::Show(expression) | StatementKind::Expression(expression) => {
                 collect_bound_expr_public(expression, bound);
             }
@@ -2680,7 +2663,8 @@ fn collect_refs_expr(
         ExpressionKind::Load { value, .. } | ExpressionKind::Convert { value, .. } => {
             collect_refs_expr(value, bound, seen, out);
         }
-        ExpressionKind::Call { arguments, .. } => {
+        ExpressionKind::Call { callee, arguments } => {
+            collect_refs_expr(callee, bound, seen, out);
             for argument in arguments {
                 collect_refs_expr(&argument.value, bound, seen, out);
             }

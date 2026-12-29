@@ -2,18 +2,26 @@
 
 **Status:** Phases 2–3 core implemented plus Phase 4 native core and Milestones
 15–17 (algebraic types, typed shared-payload layout, boxes/recursive types, heap
-provenance, generic monomorphization). The Rust workspace under `compiler/` contains
-`sushi-source`, `sushi-diagnostics`, `sushi-syntax`, `sushi-hir`, `sushi-types`,
-`sushi-ownership`, `sushi-mono`, `sushi-ir`, `sushi-opt`, `sushi-lower`,
-`sushi-llvm`, `sushi-runtime` and `sushi-driver`: source manager, diagnostics,
-lexer/parser/debug printer, HIR/name resolution, type checking, CFG ownership/borrow
-analysis, deterministic monomorphization, SIR with structural/ownership/variant/
-provenance verification, lowering, optimizer, textual LLVM 18 backend, runtime subset
-and CLI. M18 connects list operations and list iteration, and map construction,
-lookup, mutation and destruction, to existing typed SIR/LLVM/runtime groundwork.
-Immutable and changing-value map iteration also lower to typed SIR slot operations.
-Moving map iteration and broader ownership evidence remain incomplete; closures/imported
-bodies and the rest of Phase 4.5–8 remain plans.
+provenance, generic monomorphization), M18 native collections core, and M19.1–M19.5
+closure capture metadata, concrete environment generation, typed SIR closure
+operations, source-to-SIR closure lowering, and SIR verification. The Rust workspace
+under `compiler/` contains `sushi-source`, `sushi-diagnostics`, `sushi-syntax`,
+`sushi-hir`, `sushi-types`, `sushi-ownership`, `sushi-mono`, `sushi-closures`,
+`sushi-ir`, `sushi-opt`, `sushi-lower`, `sushi-llvm`, `sushi-runtime` and
+`sushi-driver`: source manager, diagnostics, lexer/parser/debug printer, HIR/name
+resolution, type checking, CFG ownership/borrow analysis, deterministic
+monomorphization, closure environment and initialization metadata, SIR with
+structural/ownership/variant/provenance/closure verification, lowering (including
+closure bodies, capture reads, construction, slots, erasure and invocation), plus
+native LLVM closure environments and indirect invocation,
+optimizer, textual LLVM 18 backend, runtime subset and CLI. M18 connects list
+operations and list iteration, and map construction, lookup, mutation and
+destruction, to existing typed SIR/LLVM/runtime groundwork. Immutable and
+changing-value map iteration also lower to typed SIR slot operations. M19.5 lowers
+the supported non-escaping closure subset to LLVM environment structs and indirect
+calls. Complete escape/lifetime proof remains M19.6. Moving map iteration and
+broader ownership evidence remain incomplete; imported bodies and the rest of
+Phase 4.5–8 remain plans.
 
 ## 1. Pipeline
 
@@ -33,16 +41,22 @@ name resolution ──► module graph, symbols, scopes, resolved paths
 type checker + inference ──► typed AST/HIR (types on every expression and pattern)
    │
    ▼
-ownership + borrow checker ──► move/borrow/region facts, drop points, errors
-   │
-   ▼
 monomorphization (sushi-mono) ──► sorted concrete MonoProgram instances,
                                   bounds/arity validation, collision-free symbols,
-                                  expanding-recursion diagnostics
+                                  concrete closure descriptors
    │
    ▼
-lowering ──► typed SSA IR (custom "SIR"): concrete monomorphized functions, explicit
-             drops, checked arithmetic/indexing, boxes/choices, arena/shared/region
+ownership + borrow checker (module + per-instance) ──► move/borrow/region facts,
+                                  closure capture facts, drop points, errors
+   │
+   ▼
+closure environments (sushi-closures) ──► concrete typed environment metadata,
+                                  deterministic initialization plans
+   │
+   ▼
+lowering (lower_module_with_closures) ──► typed SSA IR (custom "SIR"): concrete
+             monomorphized functions, closure bodies/environments/slots/invokes,
+             explicit drops, checked arithmetic/indexing, boxes/choices, arena/shared/region
              operations (planned)
    │
    ▼
@@ -74,7 +88,8 @@ counts, arenas, threads, I/O primitives).
 | 7 | Scope management | AST | scope tree, binding IDs | Lexical scopes for blocks, loop labels (nearest loop), pattern bindings, closure captures, `attempt` success bindings with definite-initialization flow |
 | 8 | Type checker | resolved AST | typed HIR | Bidirectional checking, first-order unification for generic calls, literal typing, pattern exhaustiveness, contract/impl conformance, bound checking |
 | 9 | Type inference engine | constraints from HIR | substitution | Small custom unifier (no external solver); occurs check; ambiguity diagnostics; expected-type propagation |
-| 10 | Ownership analyzer | typed HIR | move/init states, partial-move sets, drop schedule | Computes places, Copy/move decisions, drop insertion points, Cleanup calls, `moving` loops, returns, closure captures |
+| 10 | Ownership analyzer | typed HIR | move/init states, partial-move sets, drop schedule | Computes places, Copy/move decisions, drop insertion points, Cleanup calls, `moving` loops, returns, closure capture facts |
+| 10a | Closure environment generator | monomorphized closure descriptors + ownership capture facts | concrete typed environments, initialization plans | Deterministic identities/layouts, nested links and prefix-only init metadata; source diagnostics separated from internal invariant errors; no allocation or executable SIR ops |
 | 11 | Borrow checker / lifetime verifier | typed HIR + CFG | borrow errors or approved borrows | Non-lexical lifetime constraints, borrow-set dataflow over MIR-like CFG; returns conflict diagnostics with two-source spans |
 | 12 | Control-flow analysis | typed HIR/CFG | CFG, dominance, reachability, definite assignment, divergence | Shared by ownership, exhaustiveness, return-path checking, and drop elaboration; built before borrow checking |
 | 13 | Typed IR (SIR) | typed HIR + ownership facts | SSA IR per module/generic instance | Explicit types, basic blocks, phi nodes, explicit `drop`, checked ops, closures, intrinsic calls; no LLVM types yet |
@@ -98,8 +113,9 @@ compiler/
     sushi-syntax/             # lexer, token kinds, parser, AST, unparser/CST hooks
     sushi-hir/                # resolved HIR, type representations, name resolution
     sushi-types/              # type checker, unifier, contract solving, exhaustiveness
-    sushi-ownership/          # CFG, ownership, drop elaboration, borrow checker, regions
-    sushi-mono/               # deterministic concrete generic monomorphization
+    sushi-ownership/          # CFG, ownership, drop elaboration, borrow checker, regions, capture facts
+    sushi-mono/               # deterministic concrete generic monomorphization, closure descriptors
+    sushi-closures/           # concrete closure environments and deterministic initialization plans
     sushi-ir/                 # SIR definitions, verifier, builder, DataLayout, box liveness
     sushi-opt/                # optimization passes over SIR
     sushi-llvm/               # LLVM lowering and target/ABI handling (feature-gated)
@@ -112,7 +128,7 @@ compiler/
 Dependency direction is strictly acyclic:
 
 ```
-source → syntax → hir → types → mono → ownership(per-instance) → ir → opt → llvm → driver
+source → syntax → hir → types → mono → ownership(per-instance) → closures → ir → opt → llvm → driver
                      ↘ diagnostics (depended on by all, depends only on source/span)
 ```
 

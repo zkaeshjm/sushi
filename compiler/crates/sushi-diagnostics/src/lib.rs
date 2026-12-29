@@ -109,6 +109,8 @@ pub mod codes {
     pub const INVALID_INSTANTIATION: DiagnosticCode = DiagnosticCode::new("E0318");
     /// A generic instantiation chain expanded without converging.
     pub const EXPANDING_INSTANTIATION: DiagnosticCode = DiagnosticCode::new("E0319");
+    /// A closure capture type has no concrete native environment layout.
+    pub const UNSUPPORTED_CLOSURE_ENVIRONMENT: DiagnosticCode = DiagnosticCode::new("E0320");
 
     /// A place was used after its value was moved.
     pub const USE_AFTER_MOVE: DiagnosticCode = DiagnosticCode::new("E0400");

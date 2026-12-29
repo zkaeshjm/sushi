@@ -11,7 +11,7 @@ fn module(builder: FunctionBuilder) -> Module {
         functions: vec![builder.finish()],
         structs: BTreeMap::new(),
         enums: BTreeMap::new(),
-        struct_generics: BTreeMap::new(),
+        ..Module::default()
     }
 }
 
@@ -400,7 +400,7 @@ fn module_of(functions: Vec<sushi_ir::Function>) -> Module {
         functions,
         structs: BTreeMap::new(),
         enums: BTreeMap::new(),
-        struct_generics: BTreeMap::new(),
+        ..Module::default()
     }
 }
 

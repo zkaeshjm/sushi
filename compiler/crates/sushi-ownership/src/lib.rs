@@ -9,14 +9,38 @@ use std::collections::BTreeMap;
 
 use sushi_diagnostics::DiagnosticBag;
 use sushi_hir::{ModuleInterface, Type};
+use sushi_source::Span;
 use sushi_syntax::ast::Module;
-use sushi_types::{ResolvedCall, ResolvedName, TypedProgram};
+use sushi_types::{
+    CaptureOwnership, ClosureId, ResolvedCall, ResolvedName, TypedProgram, VariableId, is_copy_type,
+};
+
+/// Ownership fact recorded at one closure capture use.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClosureCaptureFact {
+    /// Source closure expression identity.
+    pub closure_id: ClosureId,
+    /// Captured source binding identity.
+    pub variable: VariableId,
+    /// Source binding name.
+    pub name: String,
+    /// Concrete capture type in the analyzed instance.
+    pub ty: Type,
+    /// Source location of the capture use.
+    pub span: Span,
+    /// Resulting copy or owned-move classification.
+    pub ownership: CaptureOwnership,
+    /// Deterministic field index in the closure environment.
+    pub field_index: usize,
+}
 
 /// Result of ownership and borrow analysis.
 #[derive(Clone, Debug)]
 pub struct OwnershipOutput {
     /// Ownership, borrow, region and concurrency diagnostics.
     pub diagnostics: DiagnosticBag,
+    /// Structured capture facts keyed by source closure identity.
+    pub closure_captures: BTreeMap<ClosureId, Vec<ClosureCaptureFact>>,
 }
 
 /// Checks ownership, moves, borrows, scratch regions and thread boundaries.
@@ -52,6 +76,7 @@ pub fn check_ownership_instance(
     }) else {
         return OwnershipOutput {
             diagnostics: DiagnosticBag::new(),
+            closure_captures: BTreeMap::new(),
         };
     };
     let synthetic = Module {
@@ -71,11 +96,16 @@ pub fn check_ownership_instance(
         }
         info.result = info.result.substitute(substitutions);
     }
-    let instance_typed = substitute_typed(typed, substitutions);
+    let instance_typed = substitute_typed(typed, substitutions, interface, catalog);
     run(&synthetic, &local_interface, catalog, &instance_typed)
 }
 
-fn substitute_typed(typed: &TypedProgram, substitutions: &[(String, Type)]) -> TypedProgram {
+fn substitute_typed(
+    typed: &TypedProgram,
+    substitutions: &[(String, Type)],
+    interface: &ModuleInterface,
+    catalog: &BTreeMap<String, ModuleInterface>,
+) -> TypedProgram {
     let substitute = |ty: &Type| ty.substitute(substitutions);
     let mut result = typed.clone();
     for ty in result.expression_types.values_mut() {
@@ -113,7 +143,43 @@ fn substitute_typed(typed: &TypedProgram, substitutions: &[(String, Type)]) -> T
             ResolvedCall::FunctionValue | ResolvedCall::Builtin { .. } => {}
         }
     }
+    for captures in result.closure_captures.values_mut() {
+        for capture in captures {
+            capture.ty = substitute(&capture.ty);
+            capture.ownership = concrete_capture_ownership(interface, catalog, &capture.ty);
+        }
+    }
+    for environment in result.closure_environments.values_mut() {
+        for field in &mut environment.fields {
+            field.ty = substitute(&field.ty);
+            field.ownership = concrete_capture_ownership(interface, catalog, &field.ty);
+        }
+        for (_, ty) in &mut environment.substitutions {
+            *ty = substitute(ty);
+        }
+    }
+    let environments = result.closure_environments.clone();
+    for (closure_id, info) in &mut result.closure_types {
+        info.signature = substitute(&info.signature);
+        if let Some(environment) = environments.get(closure_id) {
+            info.environment = environment.clone();
+        } else if let Some(environment) = result.closure_environments.get(closure_id) {
+            info.environment = environment.clone();
+        }
+    }
     result
+}
+
+fn concrete_capture_ownership(
+    interface: &ModuleInterface,
+    catalog: &BTreeMap<String, ModuleInterface>,
+    ty: &Type,
+) -> CaptureOwnership {
+    if is_copy_type(interface, catalog, ty) {
+        CaptureOwnership::Copy
+    } else {
+        CaptureOwnership::Owned
+    }
 }
 
 fn run(
@@ -135,10 +201,8 @@ fn run(
             diagnostics.push(diagnostic.clone());
         }
     }
-    for diagnostic in checker::check(module, interface, catalog, typed)
-        .diagnostics
-        .iter()
-    {
+    let checked = checker::check(module, interface, catalog, typed);
+    for diagnostic in checked.diagnostics.iter() {
         let key = (
             diagnostic.code.as_str(),
             diagnostic.primary.span.start(),
@@ -160,5 +224,8 @@ fn run(
     for diagnostic in all {
         bag.push(diagnostic);
     }
-    OwnershipOutput { diagnostics: bag }
+    OwnershipOutput {
+        diagnostics: bag,
+        closure_captures: checked.closure_captures,
+    }
 }

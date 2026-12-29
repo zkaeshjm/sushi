@@ -4,6 +4,147 @@ All notable changes to the Sushi language project are recorded here. The project
 follows a milestone-based pre-1.0 process; the language version is `0.1-draft` until the
 Phase 1 specification is ratified.
 
+## [Unreleased] — Native LLVM closure lowering (Milestone 19.5)
+
+### Added
+
+- **LLVM closure environments and ABI (`sushi-llvm`).**
+  Emits concrete typed environment structures, canonical `DataLayout`/offset
+  validation, stack or heap allocation, hidden environment parameters for closure
+  bodies, `{ ptr code, ptr environment }` closure values, indirect closure calls,
+  closure/function-value payload lowering, ordinary function-pointer payloads,
+  and environment/closure slot LLVM lowering.
+- **Native-supported subset.**
+  Basic no-capture, Copy-capture, Move-capture, immediate, local, nested and
+  generic closure SIR can lower to LLVM. Escaping function-typed returns,
+  function-typed parameters, structural captures and unsupported lifetime cases
+  produce explicit compiler diagnostics instead of dangling stack environments.
+- **Tests.**
+  Closure driver tests now assert native LLVM emission for Copy/Move captures and
+  explicit rejection of escaping function-typed closure lifetimes. Native execution
+  is guarded until LLVM 18 `llc` is discoverable.
+
+### Known limits
+
+- Heap/stack lifetime safety for returned and stored closures is deferred; M19.6
+  must add definite escape analysis.
+- Structural function captures remain rejected by `E0320`; concrete closure slots
+  cannot currently be captured into another environment.
+- LLVM 18 `llc` was not discoverable in this verification environment, so native
+  closure execution could not be run; independent compiler tests passed.
+
+## [Unreleased] — Typed SIR closure operations, lowering and verification (Milestone 19.4)
+
+### Added
+
+- **Typed SIR closure representation and metadata (`sushi-ir`).**
+  Added `SirType` distinctions (`Value`, `FunctionValue`, `FunctionPointer`,
+  `Closure`, `Environment`, `ClosurePointer`), module-level `closure_environments`
+  and `closure_definitions`, `ClosureFunctionMetadata` for closure bodies, and
+  typed SIR instructions for environment create/initialize/finish/read/move/drop,
+  closure construct/invoke/move/drop, closure stack slots, and structural
+  function-pointer/function-value operations.
+- **Source-to-SIR closure lowering (`sushi-lower`, `sushi-driver`).**
+  Wired `sushi-driver` to `lower_module_with_closures(&frontend.closures)` and
+  completed closure lowering using M19.2/M19.3 metadata: exact `VariableId` tracking
+  for captures, deterministic closure body scheduling, `Copy`/`Move` environment
+  initialization (including `ClosureCaptureSource::EnclosingField` for nested
+  closures), `ClosureEnvironmentReadField` capture reads respecting local shadowing,
+  concrete `ClosureAlloca`/`ClosureStore`/`ClosureDropPlace` slots,
+  `FunctionValueFromClosure` erasure, `function_slots` cleanup via `MoveOut` +
+  `FunctionValueDrop`, and `ResolvedCall::FunctionValue` invocation across closure
+  slots, immediate closures, and structural function values.
+- **Verifier and ownership hardening (`sushi-ir`).**
+  Verified closure metadata identity, layout, storage, nesting symmetry,
+  initialization plans, `Copy`/`Move` agreement, plan source agreement (including
+  rejecting `Value` sources when plans require `EnclosingField`), invocation
+  signatures (including extra arguments), and CFG ownership states including
+  `FunctionValue` tracking across slots, calls, invokes, capture reads, and variant
+  extractions.
+- **Explicit M19.5 LLVM boundary (`sushi-llvm`).**
+  Preserved the explicit unsupported-closure diagnostic rejecting closure metadata
+  and closure/function-value SIR during LLVM emission.
+- **Tests.**
+  Added 16 closure verifier tests in `sushi-ir/tests/verifier.rs` (21 total),
+  updated and expanded `sushi-driver/tests/closures.rs` (5 tests), and added 3
+  `closure_sir_tests` unit tests in `sushi-driver/src/lib.rs` inspecting real
+  lowered SIR and testing mutated real lowered SIR against the verifier.
+- **Docs.**
+  Synchronized `docs/design/m19-closures-architecture.md`,
+  `docs/roadmap/m19-closures.md`, `architecture/compiler-architecture.md`,
+  `architecture/repository-architecture.md`, and
+  `architecture/master-implementation-status.md`.
+
+### Known limits
+
+- M19.4 stops at verified typed SIR; native LLVM closure struct/ABI lowering,
+  runtime environment allocation/deallocation, indirect closure invocation, and
+  environment drop glue are deferred to M19.5+.
+- Concrete closure slots cannot be captured into another closure environment or
+  reassigned to a different closure definition (explicit lowering diagnostics).
+- In this environment LLVM 18 `llc` is unavailable, so 29 native execution tests in
+  `sushi-driver` fail with `LLVM 18 \`llc\` was not found` (247 passed, 0 non-`llc`
+  failures).
+
+## [Unreleased] — Closure environment generation (Milestone 19.3)
+
+### Added
+
+- **Closure environment metadata and initialization plans (`sushi-closures`).**
+  New crate between ownership analysis and lowering generates deterministic,
+  concrete, typed closure environment representations and initialization plans
+  from M19.2 capture metadata and monomorphized descriptors. Each
+  `ClosureEnvironment` records closure/enclosing identity, ordered concrete
+  fields with ownership and capture spans, capture-to-field mapping, generic
+  instance identity, nested parent/child links, canonical `DataLayout`
+  size/alignment/field offsets and deferred storage policy. Empty environments
+  produce zero-size/no-storage descriptors; non-empty environments are deferred
+  to later storage selection.
+- **Deterministic initialization planning.** Plans order `Copy`/`Move` capture
+  transfers with explicit source identities (`Binding` or enclosing field),
+  source/destination ownership transitions and `PrefixOnly` partial
+  initialization queries. Source diagnostics (including unresolved capture
+  types and M19.2 view captures) are separated from internal compiler invariant
+  errors.
+- **Shared canonical Copy classification.** `sushi_types::is_copy_type` now
+  provides structural Copy/move classification for the type checker, ownership
+  checker/CFG, monomorphization and closure generation, including Cleanup-aware
+  classification and conservative recursive rejection.
+- **Pipeline integration and validation.** `sushi-mono` concretizes closure
+  descriptors for functions, implementation methods and constant initializers;
+  `sushi-ownership` records capture facts using the existing CFG/checker (no
+  second ownership engine); `sushi-driver` generates and validates closure
+  environments after ownership checking and before lowering, retains the
+  program for M19.4, and renders source diagnostics separately from internal
+  invariant failures. Malformed programs (identity, layout/overlap, storage,
+  nesting/cycles, generic instances, duplicate/missing/reordered steps,
+  operations, sources and ownership states) are rejected.
+- **New diagnostic `E0320` (`UNSUPPORTED_CLOSURE_ENVIRONMENT`)** for concrete
+  capture types with no native `DataLayout` representation.
+- **Tests.** 10 `sushi-closures` tests and 3 `sushi-driver` closure tests cover
+  empty/copy/move environments, deterministic IDs/layouts, partial
+  initialization, nested links and local bindings, generic substitution,
+  implementation-method symbols, Cleanup-aware Copy, malformed descriptors and
+  programs, source-versus-internal error separation, rendered `E0320`, and the
+  unchanged closure lowering boundary.
+- **Docs.** Updated `docs/design/m19-closures-architecture.md` with the M19.3
+  prerequisite audit, representation, initialization, integration and
+  validation contract; updated `docs/roadmap/m19-closures.md`,
+  `architecture/master-implementation-status.md`,
+  `architecture/compiler-architecture.md` and
+  `architecture/repository-architecture.md`.
+
+### Known limits
+
+- No executable closure SIR operations, runtime environment allocation/free,
+  closure LLVM ABI lowering, indirect invocation, escape analysis or
+  environment drop glue were added. Native closure lowering remains
+  unimplemented until M19.4+.
+- Constant initializer closure scanning exists for forward compatibility, but
+  the current type checker rejects closure-valued constants as non-constant.
+- Native execution suites could not be rerun where LLVM 18 `llc` is unavailable;
+  M19.3 adds metadata only and does not change native code generation.
+
 ## [Unreleased] — Native collections completion (Milestone 18.7)
 
 ### Added

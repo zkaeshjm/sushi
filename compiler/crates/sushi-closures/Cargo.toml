@@ -1,0 +1,21 @@
+[package]
+name = "sushi-closures"
+description = "Concrete closure environment representation and initialization planning for Sushi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+sushi-source.workspace = true
+sushi-diagnostics.workspace = true
+sushi-syntax.workspace = true
+sushi-hir.workspace = true
+sushi-types.workspace = true
+sushi-ownership = { path = "../sushi-ownership" }
+sushi-mono = { path = "../sushi-mono" }
+sushi-ir = { path = "../sushi-ir" }
+
+[lints]
+workspace = true

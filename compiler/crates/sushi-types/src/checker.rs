@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::implemented_contract;
+use crate::{implemented_contract, is_copy_type};
 use sushi_diagnostics::{Diagnostic, DiagnosticBag, Label, codes};
 use sushi_hir::Type;
 use sushi_hir::interface::{
@@ -518,59 +518,7 @@ impl Checker<'_> {
     }
 
     fn is_copy(&self, ty: &Type) -> bool {
-        match ty {
-            Type::WholeNumber
-            | Type::NaturalNumber
-            | Type::SmallWholeNumber
-            | Type::Byte
-            | Type::Decimal
-            | Type::Truth
-            | Type::Nothing
-            | Type::RawPointer(_)
-            | Type::Handle(_)
-            | Type::Error => true,
-            Type::Array(inner, _) => self.is_copy(inner),
-            Type::Option(inner) => self.is_copy(inner),
-            Type::Result(a, b) => self.is_copy(a) && self.is_copy(b),
-            Type::Named { name, arguments } => {
-                if let Some(structure) = self.find_structure(name) {
-                    if self.find_implementation("Cleanup", ty).is_some() {
-                        return false;
-                    }
-                    structure.fields.iter().all(|field| {
-                        let field_ty = field.ty.substitute(
-                            &structure
-                                .generics
-                                .iter()
-                                .map(|g| g.name.clone())
-                                .zip(arguments.iter().cloned())
-                                .collect::<Vec<_>>(),
-                        );
-                        self.is_copy(&field_ty)
-                    })
-                } else if let Some(choice) = self.find_choice(name) {
-                    if self.find_implementation("Cleanup", ty).is_some() {
-                        return false;
-                    }
-                    choice.cases.iter().all(|case| {
-                        case.fields.iter().all(|field| {
-                            let field_ty = field.ty.substitute(
-                                &choice
-                                    .generics
-                                    .iter()
-                                    .map(|g| g.name.clone())
-                                    .zip(arguments.iter().cloned())
-                                    .collect::<Vec<_>>(),
-                            );
-                            self.is_copy(&field_ty)
-                        })
-                    })
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        }
+        is_copy_type(self.interface, &self.catalog, ty)
     }
 
     fn implements_contract(&self, ty: &Type, contract: &str) -> bool {
@@ -2326,15 +2274,33 @@ impl Checker<'_> {
                     self.collect_bound_expr(&argument.value, bound);
                 }
             }
+            ExpressionKind::AddressOf(place) => self.collect_bound_place(place, bound),
             ExpressionKind::Unary { operand, .. } => self.collect_bound_expr(operand, bound),
             ExpressionKind::Binary { left, right, .. } => {
                 self.collect_bound_expr(left, bound);
                 self.collect_bound_expr(right, bound);
             }
-            ExpressionKind::Field { receiver, .. } | ExpressionKind::Index { receiver, .. } => {
-                self.collect_bound_expr(receiver, bound)
+            ExpressionKind::Field { receiver, .. } => self.collect_bound_expr(receiver, bound),
+            ExpressionKind::Index { receiver, index } => {
+                self.collect_bound_expr(receiver, bound);
+                self.collect_bound_expr(index, bound);
             }
-            _ => {}
+            ExpressionKind::Missing
+            | ExpressionKind::Literal(_)
+            | ExpressionKind::This
+            | ExpressionKind::Identifier(_)
+            | ExpressionKind::NullPointer { .. } => {}
+        }
+    }
+
+    fn collect_bound_place(&self, place: &Place, bound: &mut BTreeSet<String>) {
+        match &place.kind {
+            PlaceKind::Field { base, .. } => self.collect_bound_place(base, bound),
+            PlaceKind::Index { base, index } => {
+                self.collect_bound_place(base, bound);
+                self.collect_bound_expr(index, bound);
+            }
+            PlaceKind::Missing | PlaceKind::This | PlaceKind::Identifier(_) => {}
         }
     }
 
@@ -2350,17 +2316,27 @@ impl Checker<'_> {
                 | StatementKind::Expression(expression) => {
                     self.collect_bound_expr(expression, bound)
                 }
-                StatementKind::Set(set) => self.collect_bound_expr(&set.value, bound),
+                StatementKind::Set(set) => {
+                    self.collect_bound_place(&set.target, bound);
+                    self.collect_bound_expr(&set.value, bound);
+                }
                 StatementKind::When(when) => {
                     for branch in &when.branches {
                         self.collect_bound_expr(&branch.condition, bound);
                         self.collect_bound_block(&branch.block, bound);
+                    }
+                    if let Some(otherwise) = &when.otherwise {
+                        self.collect_bound_block(otherwise, bound);
                     }
                 }
                 StatementKind::Repeat(repeat) => self.collect_bound_repeat(repeat, bound),
                 StatementKind::Inspect(inspect) => {
                     self.collect_bound_expr(&inspect.value, bound);
                     for inspect_case in &inspect.cases {
+                        self.collect_bound_pattern(&inspect_case.pattern, bound);
+                        if let Some(guard) = &inspect_case.guard {
+                            self.collect_bound_expr(guard, bound);
+                        }
                         self.collect_bound_block(&inspect_case.block, bound);
                     }
                     if let Some(block) = &inspect.otherwise {
@@ -2369,17 +2345,41 @@ impl Checker<'_> {
                 }
                 StatementKind::Attempt(attempt) => {
                     self.collect_bound_expr(&attempt.value, bound);
+                    if let Some(binding) = &attempt.binding {
+                        bound.insert(binding.name.clone());
+                    }
                     bound.insert(attempt.handler.name.clone());
                     self.collect_bound_block(&attempt.otherwise, bound);
                 }
                 StatementKind::WithinScratch(block) | StatementKind::Unsafe(block) => {
                     self.collect_bound_block(block, bound)
                 }
+                StatementKind::Store(store) => {
+                    self.collect_bound_expr(&store.value, bound);
+                    self.collect_bound_expr(&store.pointer, bound);
+                }
                 StatementKind::GiveBack(None)
                 | StatementKind::StopRepeating
-                | StatementKind::ContinueRepeating
-                | StatementKind::Store(_) => {}
+                | StatementKind::ContinueRepeating => {}
             }
+        }
+    }
+
+    fn collect_bound_pattern(&self, pattern: &Pattern, bound: &mut BTreeSet<String>) {
+        match &pattern.kind {
+            PatternKind::Box(inner)
+            | PatternKind::Some(inner)
+            | PatternKind::Success(inner)
+            | PatternKind::Failure(inner) => self.collect_bound_pattern(inner, bound),
+            PatternKind::Constructor { arguments, .. } => {
+                for argument in arguments {
+                    self.collect_bound_pattern(argument, bound);
+                }
+            }
+            PatternKind::Identifier(identifier) => {
+                bound.insert(identifier.name.clone());
+            }
+            PatternKind::Missing | PatternKind::None | PatternKind::Literal(_) => {}
         }
     }
 
@@ -2435,6 +2435,11 @@ impl Checker<'_> {
                     ordered.push((identifier.name.clone(), identifier.span));
                 }
             }
+            ExpressionKind::This => {
+                if !bound.contains("this") && seen.insert("this".to_owned()) {
+                    ordered.push(("this".to_owned(), expression.span));
+                }
+            }
             ExpressionKind::Parenthesized(inner)
             | ExpressionKind::Some(inner)
             | ExpressionKind::Success(inner)
@@ -2455,9 +2460,7 @@ impl Checker<'_> {
             }
             ExpressionKind::Closure(closure) => {
                 let mut inner_bound = bound.clone();
-                for parameter in &closure.parameters {
-                    inner_bound.insert(parameter.name.name.clone());
-                }
+                self.collect_bound_closure(closure, &mut inner_bound);
                 match &closure.body {
                     ClosureBody::Expression(inner) => {
                         self.collect_referenced_expr(inner, &inner_bound, seen, ordered)
@@ -2490,7 +2493,9 @@ impl Checker<'_> {
             ExpressionKind::AddressOf(place) => {
                 self.collect_referenced_place(place, bound, seen, ordered)
             }
-            _ => {}
+            ExpressionKind::Missing
+            | ExpressionKind::Literal(_)
+            | ExpressionKind::NullPointer { .. } => {}
         }
     }
 
@@ -2507,6 +2512,11 @@ impl Checker<'_> {
                     ordered.push((identifier.name.clone(), identifier.span));
                 }
             }
+            PlaceKind::This => {
+                if !bound.contains("this") && seen.insert("this".to_owned()) {
+                    ordered.push(("this".to_owned(), place.span));
+                }
+            }
             PlaceKind::Field { base, .. } => {
                 self.collect_referenced_place(base, bound, seen, ordered)
             }
@@ -2514,7 +2524,6 @@ impl Checker<'_> {
                 self.collect_referenced_place(base, bound, seen, ordered);
                 self.collect_referenced_expr(index, bound, seen, ordered);
             }
-            PlaceKind::This => {}
             PlaceKind::Missing => {}
         }
     }
@@ -2545,6 +2554,9 @@ impl Checker<'_> {
                         self.collect_referenced_expr(&branch.condition, bound, seen, ordered);
                         self.collect_referenced_block(&branch.block, bound, seen, ordered);
                     }
+                    if let Some(otherwise) = &when.otherwise {
+                        self.collect_referenced_block(otherwise, bound, seen, ordered);
+                    }
                 }
                 StatementKind::Repeat(repeat) => match &repeat.clause {
                     RepeatClause::While { condition } => {
@@ -2565,6 +2577,9 @@ impl Checker<'_> {
                 StatementKind::Inspect(inspect) => {
                     self.collect_referenced_expr(&inspect.value, bound, seen, ordered);
                     for inspect_case in &inspect.cases {
+                        if let Some(guard) = &inspect_case.guard {
+                            self.collect_referenced_expr(guard, bound, seen, ordered);
+                        }
                         self.collect_referenced_block(&inspect_case.block, bound, seen, ordered);
                     }
                     if let Some(block) = &inspect.otherwise {
@@ -2578,10 +2593,13 @@ impl Checker<'_> {
                 StatementKind::WithinScratch(block) | StatementKind::Unsafe(block) => {
                     self.collect_referenced_block(block, bound, seen, ordered)
                 }
+                StatementKind::Store(store) => {
+                    self.collect_referenced_expr(&store.value, bound, seen, ordered);
+                    self.collect_referenced_expr(&store.pointer, bound, seen, ordered);
+                }
                 StatementKind::GiveBack(None)
                 | StatementKind::StopRepeating
-                | StatementKind::ContinueRepeating
-                | StatementKind::Store(_) => {}
+                | StatementKind::ContinueRepeating => {}
             }
         }
     }

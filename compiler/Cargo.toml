@@ -8,6 +8,7 @@ members = [
     "crates/sushi-types",
     "crates/sushi-ownership",
     "crates/sushi-mono",
+    "crates/sushi-closures",
     "crates/sushi-ir",
     "crates/sushi-runtime",
     "crates/sushi-llvm",

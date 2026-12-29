@@ -23,6 +23,7 @@ sushi-hir.workspace = true
 sushi-types.workspace = true
 sushi-ownership = { path = "../sushi-ownership" }
 sushi-mono = { path = "../sushi-mono" }
+sushi-closures = { path = "../sushi-closures" }
 sushi-ir = { path = "../sushi-ir" }
 sushi-lower = { path = "../sushi-lower" }
 sushi-llvm = { path = "../sushi-llvm" }

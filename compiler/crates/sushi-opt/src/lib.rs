@@ -448,7 +448,61 @@ fn eliminate_dead_code(function: &mut Function) -> usize {
                         used.insert(*map);
                         used.insert(*index);
                     }
-                    Instruction::ConstInt { .. }
+                    Instruction::ClosureEnvironmentInitializeField {
+                        environment,
+                        source,
+                        ..
+                    } => {
+                        used.insert(*environment);
+                        match source {
+                            sushi_ir::ClosureCaptureSource::Value(value) => {
+                                used.insert(*value);
+                            }
+                            sushi_ir::ClosureCaptureSource::EnclosingField {
+                                environment, ..
+                            } => {
+                                used.insert(*environment);
+                            }
+                        }
+                    }
+                    Instruction::ClosureEnvironmentFinish { environment }
+                    | Instruction::ClosureEnvironmentDrop { environment }
+                    | Instruction::ClosureEnvironmentReadField { environment, .. }
+                    | Instruction::ClosureEnvironmentMove { environment, .. }
+                    | Instruction::ClosureConstruct { environment, .. } => {
+                        used.insert(*environment);
+                    }
+                    Instruction::ClosureInvoke {
+                        closure, arguments, ..
+                    }
+                    | Instruction::FunctionValueInvoke {
+                        callable: closure,
+                        arguments,
+                        ..
+                    } => {
+                        used.insert(*closure);
+                        used.extend(arguments.iter().copied());
+                    }
+                    Instruction::ClosureMove { closure, .. }
+                    | Instruction::ClosureDrop { closure }
+                    | Instruction::FunctionValueDrop { value: closure }
+                    | Instruction::FunctionValueFromClosure { closure, .. } => {
+                        used.insert(*closure);
+                    }
+                    Instruction::ClosureLoad { pointer, .. }
+                    | Instruction::ClosureMoveOut { pointer, .. }
+                    | Instruction::ClosureDropPlace { pointer }
+                    | Instruction::FunctionValueFromPointer { pointer, .. } => {
+                        used.insert(*pointer);
+                    }
+                    Instruction::ClosureStore { pointer, value } => {
+                        used.insert(*pointer);
+                        used.insert(*value);
+                    }
+                    Instruction::ClosureEnvironmentCreate { .. }
+                    | Instruction::ClosureAlloca { .. }
+                    | Instruction::FunctionPointer { .. }
+                    | Instruction::ConstInt { .. }
                     | Instruction::ConstTruth { .. }
                     | Instruction::ConstText { .. }
                     | Instruction::ConstDecimal { .. }
@@ -523,7 +577,27 @@ fn eliminate_dead_code(function: &mut Function) -> usize {
                 | Instruction::MapSlotKeyPtr { .. }
                 | Instruction::MapSlotValuePtr { .. }
                 | Instruction::MapTakeSlotKey { .. }
-                | Instruction::MapTakeSlotValue { .. } => true,
+                | Instruction::MapTakeSlotValue { .. }
+                | Instruction::ClosureEnvironmentCreate { .. }
+                | Instruction::ClosureEnvironmentInitializeField { .. }
+                | Instruction::ClosureEnvironmentFinish { .. }
+                | Instruction::ClosureEnvironmentReadField { .. }
+                | Instruction::ClosureEnvironmentMove { .. }
+                | Instruction::ClosureEnvironmentDrop { .. }
+                | Instruction::ClosureConstruct { .. }
+                | Instruction::ClosureInvoke { .. }
+                | Instruction::ClosureMove { .. }
+                | Instruction::ClosureDrop { .. }
+                | Instruction::ClosureAlloca { .. }
+                | Instruction::ClosureLoad { .. }
+                | Instruction::ClosureStore { .. }
+                | Instruction::ClosureMoveOut { .. }
+                | Instruction::ClosureDropPlace { .. }
+                | Instruction::FunctionPointer { .. }
+                | Instruction::FunctionValueFromPointer { .. }
+                | Instruction::FunctionValueFromClosure { .. }
+                | Instruction::FunctionValueInvoke { .. }
+                | Instruction::FunctionValueDrop { .. } => true,
             });
             removed += before - block.instructions.len();
         }

@@ -1,6 +1,7 @@
 # M19 Closure Implementation Roadmap
 
-**Architecture gate:** M19.1 complete. Native implementation is not started.
+**Architecture gate:** M19.1–M19.5 complete. LLVM closure lowering is implemented
+for the supported non-escaping subset; escape/lifetime analysis remains M19.6.
 
 ## M19.1 — Closure Semantics and Environment Architecture
 
@@ -33,33 +34,64 @@ No LLVM lowering in this milestone.
 
 ## M19.3 — Closure Environment Generation
 
-**Scope:**
+**Status: COMPLETE**
 
-- generate concrete environment types after monomorphization;
-- emit capture copy/move initialization;
-- add stack-environment Alloca support;
-- add heap-environment allocation for escaping closures;
-- add environment move and drop metadata;
-- generate environment drop glue using existing cleanup infrastructure;
-- test partial/conditional initialization and destruction.
+**Scope boundary:** generate concrete typed environment metadata and deterministic
+initialization plans after monomorphization and ownership analysis. Executable SIR
+closure construction, runtime allocation, environment drop glue and LLVM lowering are
+explicitly deferred to later milestones.
 
-No full native invocation is required until M19.4/5, but environment construction
-must be represented in SIR and verified.
+- audit and document M19.2 prerequisites (identity, metadata, Copy/Move, ordering,
+  descriptors, generic substitution, nesting and descriptor validation);
+- add the `sushi-closures` stage between ownership analysis and lowering;
+- generate per-closure environment identities, ordered concrete fields, capture
+  mapping, ownership, generic instance identity, nested parent/child links, canonical
+  `DataLayout` offsets/sizes/alignment and empty/non-empty storage policy metadata;
+- generate deterministic Copy/Move initialization plans with source identity,
+  ordering, source/destination ownership transitions and prefix-only partial
+  initialization queries;
+- aggregate module and per-instance ownership capture facts without adding a second
+  ownership engine;
+- validate generated representations and reject malformed IDs, fields, layouts,
+  links, steps, states and sources; separate source diagnostics (`E0320` for
+  unsupported capture layouts) from internal invariant violations;
+- test empty, Copy/Move, deterministic, nested, generic, method, canonical-Cleanup,
+  malformed-representation, partial-initialization and driver integration behavior;
+- update architecture, roadmap and master status documents.
+
+No closure SIR operations, runtime environment allocation/free, closure ABI lowering
+or environment drop glue are added in M19.3.
 
 ## M19.4 — Typed SIR Closure Operations and Verification
 
-**Scope:**
+**Status: COMPLETE**
 
-- add closure create/capture/invoke/drop/move operations;
-- define and verify concrete closure/environment types;
-- verify argument/result signature and environment field types;
-- reject repeated drop, move-after-move and capture mismatch;
-- integrate closure ownership with existing SIR ownership verification;
-- add malformed-SIR tests.
+- `SirType` distinguishes `Value`, `FunctionValue`, `FunctionPointer`, `Closure`,
+  `Environment`, and `ClosurePointer`;
+- concrete closure definitions, environment metadata, and `ClosureFunctionMetadata`
+  are stored directly on `sushi_ir::Module` and `Function`;
+- environment create/init/finish/read/move/drop, closure construct/invoke/move/drop,
+  closure-slot, and function-value SIR operations are defined and verified;
+- `sushi-lower` schedules and lowers closure bodies (including nested closures and
+  monomorphized generic instances), capture reads (`ClosureEnvironmentReadField`),
+  closure expression construction (`ClosureEnvironmentCreate`..`ClosureConstruct`),
+  concrete closure slots, structural `FunctionValue` erasure, and `ResolvedCall::FunctionValue`
+  invocation (`ClosureLoad`+`ClosureInvoke`, immediate `ClosureInvoke`+`ClosureDrop`,
+  and `FunctionValueInvoke`+temporary `FunctionValueDrop`);
+- `sushi-driver` routes `frontend.closures` into `lower_module_with_closures`;
+- `sushi-ir` verifies metadata identity, layout, nesting links, initialization plans,
+  Copy/Move agreement, plan source agreement, invocation signatures, and CFG ownership
+  states (including `FunctionValue` tracking across slots, calls, invokes, captures,
+  and variant fields);
+- `sushi-llvm` preserves the explicit unsupported-closure diagnostic stopping at M19.4;
+- verifier negative tests and source-to-SIR driver/unit tests cover both valid and
+  malformed closure SIR.
 
-No LLVM lowering is part of this gate.
+No LLVM closure lowering or runtime environment allocation is part of this gate.
 
 ## M19.5 — Native LLVM Closure Lowering
+
+**Status: COMPLETE (supported non-escaping subset)**
 
 **Scope:**
 
@@ -69,6 +101,19 @@ No LLVM lowering is part of this gate.
 - emit stack and heap environment storage;
 - emit closure drop calls and free callbacks;
 - run native invocation, argument, return and generic closure tests.
+
+**Implemented:**
+
+- concrete LLVM environment struct definitions and canonical layout validation;
+- stack Allocas for non-empty Deferred/Stack environments and heap allocation for
+  explicit Heap environments using existing `sushi_alloc_box`;
+- hidden environment pointer parameters for closure body functions;
+- `{ ptr, ptr }` closure values and indirect calls;
+- closure/function-value conversion and invocation lowering;
+- ordinary named function pointers and direct named calls remain separate.
+
+**Explicitly unsupported:** escaping function-typed closure returns/parameters,
+structural function captures (`E0320`) and concrete closure-slot capture.
 
 ## M19.6 — Ownership, Escaping Lifetimes and Deterministic Destruction
 
@@ -94,5 +139,6 @@ No LLVM lowering is part of this gate.
 
 ## Recommended next action
 
-Stop after M19.2 and wait for approval. M19.3 should implement concrete environment
-generation and initialization without native closure invocation or LLVM lowering.
+Stop after M19.4. M19.5 should implement the SIR-to-LLVM contract: concrete LLVM
+environment struct generation, stack/heap environment storage, `{ ptr code, ptr env }`
+closure ABI, indirect closure invocation, closure drop calls and native execution tests.

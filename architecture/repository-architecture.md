@@ -1,15 +1,19 @@
 # Repository architecture
 
-**Status:** Phase 1 architecture; Phase 2 complete and Phase 4 native core
-implemented through Milestone 17. The `compiler/` Rust workspace has 13 crates:
+**Status:** Phase 1 architecture; Phase 2 complete, Phase 4 native core
+implemented through Milestone 18 and M19.1–M19.5 closure capture metadata, concrete
+environment planning, typed SIR closure operations, native LLVM environment and
+indirect-invocation lowering. The `compiler/` Rust
+workspace has 14 crates:
 `sushi-source`, `sushi-diagnostics`, `sushi-syntax`, `sushi-hir`, `sushi-types`,
-`sushi-ownership`, `sushi-mono`, `sushi-ir`, `sushi-opt`, `sushi-lower`,
-`sushi-llvm`, `sushi-runtime` and `sushi-driver`, covering parsing, module
-interfaces, type/generic/exhaustiveness checking, ownership/borrow/region checks,
-deterministic monomorphization, SIR verification, lowering, optimization, textual
-LLVM 18 emission, runtime subset and CLI. Top-level `tests/`, `benchmarks/`,
-`examples/` and `specification/` are populated; `runtime/`, `standard-library/`,
-`tools/` and `documentation/` still contain placeholders or future plans.
+`sushi-ownership`, `sushi-mono`, `sushi-closures`, `sushi-ir`, `sushi-opt`,
+`sushi-lower`, `sushi-llvm`, `sushi-runtime` and `sushi-driver`, covering parsing,
+module interfaces, type/generic/exhaustiveness checking, ownership/borrow/region
+checks, deterministic monomorphization, concrete closure environment/initialization
+metadata, SIR verification, lowering, optimization, textual LLVM 18 emission,
+runtime subset and CLI. Top-level `tests/`, `benchmarks/`, `examples/` and
+`specification/` are populated; `runtime/`, `standard-library/`, `tools/` and
+`documentation/` still contain placeholders or future plans.
 
 ## 1. Monorepo layout
 
@@ -77,8 +81,11 @@ See `architecture/compiler-architecture.md` §3 for the crate graph. Rules:
 - `sushi-types` depends on `sushi-hir`, never on IR/LLVM.
 - `sushi-ownership` depends on typed HIR/CFG; no LLVM.
 - `sushi-mono` depends on syntax/HIR/types/diagnostics and no IR/LLVM; it produces a
-  deterministic concrete `MonoProgram` consumed by lowering and per-instance
-  ownership checks.
+  deterministic concrete `MonoProgram` consumed by lowering, per-instance ownership
+  checks and closure environment generation.
+- `sushi-closures` depends on types/mono/ownership/IR layout metadata and diagnostics,
+  with no LLVM; it produces deterministic closure environment and initialization
+  metadata without executable closure SIR ops, allocation or drop glue.
 - `sushi-llvm` is the only crate that knows LLVM; currently it emits textual LLVM 18
   IR and `sushi-driver` invokes `llc`/`cc` (no `inkwell` dependency).
 - `sushi-driver` is the only crate that invokes linkers and the filesystem for outputs.

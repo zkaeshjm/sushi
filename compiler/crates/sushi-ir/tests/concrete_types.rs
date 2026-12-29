@@ -8,7 +8,7 @@ fn module_with(function: sushi_ir::Function) -> Module {
         functions: vec![function],
         structs: BTreeMap::new(),
         enums: BTreeMap::new(),
-        struct_generics: BTreeMap::new(),
+        ..Module::default()
     }
 }
 
@@ -85,7 +85,7 @@ fn verifier_accepts_parameterised_layout_templates_but_rejects_stray_parameters(
             "main.Pair".to_owned(),
             vec!["First".to_owned(), "Second".to_owned()],
         )]),
-        enums: BTreeMap::new(),
+        ..Module::default()
     };
     let valid = verify_module(&valid_template);
     assert!(valid.is_ok(), "{:?}", valid.errors);
@@ -116,7 +116,7 @@ fn verifier_accepts_parameterised_layout_templates_but_rejects_stray_parameters(
             vec![Type::Parameter("T".to_owned())],
         )]),
         struct_generics: BTreeMap::from([("main.Pair".to_owned(), vec!["T".to_owned()])]),
-        enums: BTreeMap::new(),
+        ..Module::default()
     };
     let mut builder = FunctionBuilder::new("bad_arity", Type::Nothing);
     let pair_without_arguments = Type::Named {

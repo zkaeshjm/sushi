@@ -26,8 +26,8 @@ use sushi_syntax::ast::{
     RepeatClause, Statement, StatementKind,
 };
 use sushi_types::{
-    ClosureEnvironmentDescriptor, ClosureId, ClosureInstanceId, ResolvedCall, TypedProgram,
-    implemented_contract,
+    CaptureOwnership, ClosureEnvironmentDescriptor, ClosureId, ClosureInstanceId, ResolvedCall,
+    TypedProgram, implemented_contract, is_copy_type,
 };
 
 /// Maximum nesting depth of distinct generic instantiation demands before the
@@ -103,11 +103,34 @@ impl MonoProgram {
         })
     }
 
+    /// Iterates all concrete closure environment descriptors in deterministic
+    /// instance/closure order.
+    pub fn iter_closure_environments(
+        &self,
+    ) -> impl Iterator<Item = (&ClosureInstanceId, &ClosureEnvironmentDescriptor)> {
+        self.closure_environments.iter()
+    }
+
+    /// Returns all concrete closure environment descriptors keyed by concrete
+    /// enclosing symbol and source closure identity.
+    #[must_use]
+    pub fn closure_environments(
+        &self,
+    ) -> &BTreeMap<ClosureInstanceId, ClosureEnvironmentDescriptor> {
+        &self.closure_environments
+    }
+
     /// Validates all concrete closure environments have fully resolved field types.
     #[must_use]
     pub fn validate_concrete_closure_environments(&self) -> Vec<String> {
         let mut errors = Vec::new();
         for (instance_id, descriptor) in &self.closure_environments {
+            if descriptor.closure_id != instance_id.closure_id {
+                errors.push(format!(
+                    "closure descriptor {:?} does not match enclosing symbol `{}` key {:?}",
+                    descriptor.closure_id, instance_id.enclosing_symbol, instance_id.closure_id
+                ));
+            }
             for field in &descriptor.fields {
                 if field.ty.contains_unresolved() {
                     errors.push(format!(
@@ -317,7 +340,8 @@ pub fn monomorphize(
         .enumerate()
         .map(|(index, instance)| (instance.symbol.clone(), index))
         .collect();
-    let closure_environments = build_closure_environments(module, interface, &instances, typed);
+    let closure_environments =
+        build_closure_environments(module, interface, catalog, &instances, typed);
     Ok(MonoProgram {
         instances,
         symbols,
@@ -328,63 +352,123 @@ pub fn monomorphize(
 fn build_closure_environments(
     module: &ast::Module,
     interface: &ModuleInterface,
+    catalog: &BTreeMap<String, ModuleInterface>,
     instances: &[FunctionInstance],
     typed: &TypedProgram,
 ) -> BTreeMap<ClosureInstanceId, ClosureEnvironmentDescriptor> {
     let mut out = BTreeMap::new();
 
+    let mut insert_for_symbol =
+        |symbol: String, closure_ids: &[ClosureId], substitutions: &[(String, Type)]| {
+            for closure_id in closure_ids {
+                let Some(source) = typed.closure_environments.get(closure_id) else {
+                    continue;
+                };
+                let concrete = concretize_descriptor(source, substitutions, interface, catalog);
+                out.insert(
+                    ClosureInstanceId {
+                        enclosing_symbol: symbol.clone(),
+                        closure_id: *closure_id,
+                    },
+                    concrete,
+                );
+            }
+        };
+
     for declaration in &module.declarations {
-        let ast::DeclarationKind::Function(function) = &declaration.kind else {
-            continue;
-        };
-        let Some(info) = interface
-            .functions
-            .values()
-            .find(|candidate| candidate.name == function.name.name)
-        else {
-            continue;
-        };
-        let canonical = info.canonical.clone();
-        let mut closure_ids = Vec::new();
-        collect_closure_ids_block(&function.body, &mut closure_ids);
-        for closure_id in closure_ids {
-            let Some(source) = typed.closure_environments.get(&closure_id) else {
-                continue;
-            };
-
-            if info.generics.is_empty() {
-                let key = ClosureInstanceId {
-                    enclosing_symbol: canonical.clone(),
-                    closure_id,
+        match &declaration.kind {
+            ast::DeclarationKind::Function(function) => {
+                let Some(info) = interface
+                    .functions
+                    .values()
+                    .find(|candidate| candidate.name == function.name.name)
+                else {
+                    continue;
                 };
-                out.insert(key, source.clone());
-            }
-
-            for instance in instances
-                .iter()
-                .filter(|instance| instance.canonical == canonical)
-            {
-                let mut concrete = source.clone();
-                concrete.substitutions = instance.substitutions.clone();
-                for field in &mut concrete.fields {
-                    field.ty = field.ty.substitute(&instance.substitutions);
+                let canonical = info.canonical.clone();
+                let mut closure_ids = Vec::new();
+                collect_closure_ids_block(&function.body, &mut closure_ids);
+                if info.generics.is_empty() {
+                    insert_for_symbol(canonical.clone(), &closure_ids, &[]);
                 }
-                let key = ClosureInstanceId {
-                    enclosing_symbol: instance.symbol.clone(),
-                    closure_id,
-                };
-                out.insert(key, concrete);
+                for instance in instances
+                    .iter()
+                    .filter(|instance| instance.canonical == canonical)
+                {
+                    insert_for_symbol(
+                        instance.symbol.clone(),
+                        &closure_ids,
+                        &instance.substitutions,
+                    );
+                }
             }
+            ast::DeclarationKind::Implementation(implementation) => {
+                let Some(info) = interface
+                    .implementations
+                    .iter()
+                    .find(|candidate| candidate.span == declaration.span)
+                else {
+                    continue;
+                };
+                for method in &implementation.methods {
+                    let symbol = implementation_method_symbol(
+                        &info.contract,
+                        &info.target,
+                        &method.name.name,
+                    );
+                    let mut closure_ids = Vec::new();
+                    collect_closure_ids_block(&method.body, &mut closure_ids);
+                    insert_for_symbol(symbol, &closure_ids, &[]);
+                }
+            }
+            ast::DeclarationKind::Constant(constant) => {
+                let Some(info) = interface.constants.get(&constant.name.name) else {
+                    continue;
+                };
+                let mut closure_ids = Vec::new();
+                collect_closure_ids_expr(&constant.value, &mut closure_ids);
+                insert_for_symbol(info.canonical.clone(), &closure_ids, &[]);
+            }
+            _ => {}
         }
     }
     out
+}
+
+fn concretize_descriptor(
+    source: &ClosureEnvironmentDescriptor,
+    substitutions: &[(String, Type)],
+    interface: &ModuleInterface,
+    catalog: &BTreeMap<String, ModuleInterface>,
+) -> ClosureEnvironmentDescriptor {
+    let mut concrete = source.clone();
+    concrete.substitutions = substitutions.to_vec();
+    for field in &mut concrete.fields {
+        field.ty = field.ty.substitute(substitutions);
+        field.ownership = if is_copy_type(interface, catalog, &field.ty) {
+            CaptureOwnership::Copy
+        } else {
+            CaptureOwnership::Owned
+        };
+    }
+    concrete
+}
+
+/// Deterministic symbol for one implementation method. Shared with lowering so
+/// closure environments inside methods use the same enclosing symbol.
+#[must_use]
+pub fn implementation_method_symbol(contract: &str, target: &Type, method: &str) -> String {
+    format!("__impl__{contract}__{target}__{method}")
 }
 
 fn collect_closure_ids_block(block: &ast::Block, out: &mut Vec<ClosureId>) {
     for statement in &block.statements {
         match &statement.kind {
             StatementKind::Remember(remember) => collect_closure_ids_expr(&remember.value, out),
-            StatementKind::Set(set) => collect_closure_ids_expr(&set.value, out),
+            StatementKind::Set(set) => {
+                collect_closure_ids_place(&set.target, out);
+                collect_closure_ids_expr(&set.value, out);
+            }
             StatementKind::Show(expression)
             | StatementKind::GiveBack(Some(expression))
             | StatementKind::Expression(expression) => collect_closure_ids_expr(expression, out),
@@ -392,6 +476,9 @@ fn collect_closure_ids_block(block: &ast::Block, out: &mut Vec<ClosureId>) {
                 for branch in &when.branches {
                     collect_closure_ids_expr(&branch.condition, out);
                     collect_closure_ids_block(&branch.block, out);
+                }
+                if let Some(otherwise) = &when.otherwise {
+                    collect_closure_ids_block(otherwise, out);
                 }
             }
             StatementKind::Repeat(repeat) => {
@@ -411,6 +498,9 @@ fn collect_closure_ids_block(block: &ast::Block, out: &mut Vec<ClosureId>) {
             StatementKind::Inspect(inspect) => {
                 collect_closure_ids_expr(&inspect.value, out);
                 for inspect_case in &inspect.cases {
+                    if let Some(guard) = &inspect_case.guard {
+                        collect_closure_ids_expr(guard, out);
+                    }
                     collect_closure_ids_block(&inspect_case.block, out);
                 }
                 if let Some(block) = &inspect.otherwise {
@@ -424,8 +514,25 @@ fn collect_closure_ids_block(block: &ast::Block, out: &mut Vec<ClosureId>) {
             StatementKind::WithinScratch(block) | StatementKind::Unsafe(block) => {
                 collect_closure_ids_block(block, out)
             }
-            _ => {}
+            StatementKind::Store(store) => {
+                collect_closure_ids_expr(&store.value, out);
+                collect_closure_ids_expr(&store.pointer, out);
+            }
+            StatementKind::GiveBack(None)
+            | StatementKind::StopRepeating
+            | StatementKind::ContinueRepeating => {}
         }
+    }
+}
+
+fn collect_closure_ids_place(place: &Place, out: &mut Vec<ClosureId>) {
+    match &place.kind {
+        PlaceKind::Field { base, .. } => collect_closure_ids_place(base, out),
+        PlaceKind::Index { base, index } => {
+            collect_closure_ids_place(base, out);
+            collect_closure_ids_expr(index, out);
+        }
+        PlaceKind::Missing | PlaceKind::This | PlaceKind::Identifier(_) => {}
     }
 }
 
@@ -460,6 +567,7 @@ fn collect_closure_ids_expr(expression: &Expression, out: &mut Vec<ClosureId>) {
                 collect_closure_ids_expr(&argument.value, out);
             }
         }
+        ExpressionKind::AddressOf(place) => collect_closure_ids_place(place, out),
         ExpressionKind::Field { receiver, .. } => collect_closure_ids_expr(receiver, out),
         ExpressionKind::Index { receiver, index } => {
             collect_closure_ids_expr(receiver, out);
@@ -470,7 +578,11 @@ fn collect_closure_ids_expr(expression: &Expression, out: &mut Vec<ClosureId>) {
             collect_closure_ids_expr(left, out);
             collect_closure_ids_expr(right, out);
         }
-        _ => {}
+        ExpressionKind::Missing
+        | ExpressionKind::Literal(_)
+        | ExpressionKind::This
+        | ExpressionKind::Identifier(_)
+        | ExpressionKind::NullPointer { .. } => {}
     }
 }
 

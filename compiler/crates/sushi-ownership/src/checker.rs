@@ -6,12 +6,14 @@ use sushi_diagnostics::{Diagnostic, DiagnosticBag, Label, codes};
 use sushi_hir::Type;
 use sushi_hir::interface::{ModuleInterface, ReceiverKind};
 use sushi_syntax::ast::{
-    self, Block, ClosureBody, ClosureExpression, Expression, ExpressionKind, Pattern, PatternKind,
-    Place, PlaceKind, RepeatClause, Statement, StatementKind,
+    self, Block, ClosureBody, ClosureExpression, Expression, ExpressionKind, NodeId, Pattern,
+    PatternKind, Place, PlaceKind, RepeatClause, Statement, StatementKind,
 };
 
-use crate::OwnershipOutput;
-use sushi_types::{ResolvedCall, TypedProgram};
+use crate::{ClosureCaptureFact, OwnershipOutput};
+use sushi_types::{
+    CaptureOwnership, ClosureId, ResolvedCall, TypedProgram, VariableId, is_copy_type,
+};
 
 #[derive(Clone, Debug)]
 struct OwnLocal {
@@ -59,6 +61,7 @@ struct Checker<'a> {
     prelude: ModuleInterface,
     typed: &'a TypedProgram,
     diagnostics: DiagnosticBag,
+    closure_captures: BTreeMap<ClosureId, Vec<ClosureCaptureFact>>,
     scopes: Vec<Scope>,
     loop_depth: u32,
     region_depth: u32,
@@ -80,6 +83,7 @@ pub(crate) fn check(
         prelude: sushi_hir::prelude_interface(),
         typed,
         diagnostics: DiagnosticBag::new(),
+        closure_captures: BTreeMap::new(),
         scopes: Vec::new(),
         loop_depth: 0,
         region_depth: 0,
@@ -96,7 +100,10 @@ pub(crate) fn check(
     for diagnostic in diagnostics {
         bag.push(diagnostic);
     }
-    OwnershipOutput { diagnostics: bag }
+    OwnershipOutput {
+        diagnostics: bag,
+        closure_captures: checker.closure_captures,
+    }
 }
 
 impl Checker<'_> {
@@ -1143,7 +1150,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            ExpressionKind::Closure(closure) => self.check_closure(closure),
+            ExpressionKind::Closure(closure) => self.check_closure(closure, expression.id),
             ExpressionKind::Some(inner)
             | ExpressionKind::Success(inner)
             | ExpressionKind::Failure(inner)
@@ -1507,10 +1514,12 @@ impl Checker<'_> {
         Vec::new()
     }
 
-    fn check_closure(&mut self, closure: &ClosureExpression) {
+    fn check_closure(&mut self, closure: &ClosureExpression, expression_id: NodeId) {
+        let closure_id = ClosureId(expression_id);
         let captures = self.closure_captures(closure);
         let outer_snapshot = self.snapshot();
         let mut capture_locals = Vec::new();
+        let mut facts = Vec::new();
         for (name, span) in &captures {
             let Some(local) = self.local(name).cloned() else {
                 continue;
@@ -1523,7 +1532,30 @@ impl Checker<'_> {
                     "borrowed value cannot be captured",
                 );
             }
-            if !self.is_copy(&local.ty) {
+            let ownership = if self.is_copy(&local.ty) {
+                CaptureOwnership::Copy
+            } else {
+                CaptureOwnership::Owned
+            };
+            let metadata = self
+                .typed
+                .closure_captures
+                .get(&closure_id)
+                .and_then(|captures| captures.iter().find(|capture| capture.name == *name));
+            facts.push(ClosureCaptureFact {
+                closure_id,
+                variable: metadata
+                    .map(|capture| capture.variable)
+                    .unwrap_or(VariableId(expression_id)),
+                name: name.clone(),
+                ty: local.ty.clone(),
+                span: *span,
+                ownership,
+                field_index: metadata
+                    .map(|capture| capture.field_index)
+                    .unwrap_or(facts.len()),
+            });
+            if ownership == CaptureOwnership::Owned {
                 let info = PlaceInfo {
                     root: name.clone(),
                     fields: Vec::new(),
@@ -1535,6 +1567,7 @@ impl Checker<'_> {
             }
             capture_locals.push((name.clone(), local.ty.clone(), local.region_depth));
         }
+        self.closure_captures.insert(closure_id, facts);
         let _ = outer_snapshot;
         self.push_scope();
         for (name, ty, region_depth) in capture_locals {
@@ -1631,7 +1664,9 @@ impl Checker<'_> {
             | ExpressionKind::Success(inner)
             | ExpressionKind::Failure(inner)
             | ExpressionKind::Boxed(inner)
-            | ExpressionKind::Unboxed(inner) => self.collect_bound_expr(inner, bound),
+            | ExpressionKind::Unboxed(inner)
+            | ExpressionKind::Load { value: inner, .. }
+            | ExpressionKind::Convert { value: inner, .. } => self.collect_bound_expr(inner, bound),
             ExpressionKind::Collection(entries) => {
                 for entry in entries {
                     self.collect_bound_expr(&entry.element, bound);
@@ -1640,23 +1675,39 @@ impl Checker<'_> {
                     }
                 }
             }
-            ExpressionKind::Call { arguments, .. } => {
+            ExpressionKind::Call { callee, arguments } => {
+                self.collect_bound_expr(callee, bound);
                 for argument in arguments {
                     self.collect_bound_expr(&argument.value, bound);
                 }
             }
-            ExpressionKind::Field { receiver, .. } | ExpressionKind::Index { receiver, .. } => {
+            ExpressionKind::AddressOf(place) => self.collect_bound_place(place, bound),
+            ExpressionKind::Field { receiver, .. } => self.collect_bound_expr(receiver, bound),
+            ExpressionKind::Index { receiver, index } => {
                 self.collect_bound_expr(receiver, bound);
-                if let ExpressionKind::Index { index, .. } = &expression.kind {
-                    self.collect_bound_expr(index, bound);
-                }
+                self.collect_bound_expr(index, bound);
             }
             ExpressionKind::Unary { operand, .. } => self.collect_bound_expr(operand, bound),
             ExpressionKind::Binary { left, right, .. } => {
                 self.collect_bound_expr(left, bound);
                 self.collect_bound_expr(right, bound);
             }
-            _ => {}
+            ExpressionKind::Missing
+            | ExpressionKind::Literal(_)
+            | ExpressionKind::This
+            | ExpressionKind::Identifier(_)
+            | ExpressionKind::NullPointer { .. } => {}
+        }
+    }
+
+    fn collect_bound_place(&self, place: &Place, bound: &mut BTreeSet<String>) {
+        match &place.kind {
+            PlaceKind::Field { base, .. } => self.collect_bound_place(base, bound),
+            PlaceKind::Index { base, index } => {
+                self.collect_bound_place(base, bound);
+                self.collect_bound_expr(index, bound);
+            }
+            PlaceKind::Missing | PlaceKind::This | PlaceKind::Identifier(_) => {}
         }
     }
 
@@ -1668,6 +1719,7 @@ impl Checker<'_> {
                     self.collect_bound_expr(&remember.value, bound);
                 }
                 StatementKind::Set(set) => {
+                    self.collect_bound_place(&set.target, bound);
                     self.collect_bound_expr(&set.value, bound);
                 }
                 StatementKind::Show(expression) | StatementKind::Expression(expression) => {
@@ -1821,7 +1873,8 @@ impl Checker<'_> {
             ExpressionKind::Load { value, .. } | ExpressionKind::Convert { value, .. } => {
                 self.collect_referenced_expr(value, bound, seen, ordered);
             }
-            ExpressionKind::Call { arguments, .. } => {
+            ExpressionKind::Call { callee, arguments } => {
+                self.collect_referenced_expr(callee, bound, seen, ordered);
                 for argument in arguments {
                     self.collect_referenced_expr(&argument.value, bound, seen, ordered);
                 }
@@ -2062,50 +2115,7 @@ impl Checker<'_> {
     }
 
     fn is_copy(&self, ty: &Type) -> bool {
-        match ty {
-            Type::WholeNumber
-            | Type::NaturalNumber
-            | Type::SmallWholeNumber
-            | Type::Byte
-            | Type::Decimal
-            | Type::Truth
-            | Type::Nothing
-            | Type::RawPointer(_)
-            | Type::Handle(_)
-            | Type::Error => true,
-            Type::Array(inner, _) | Type::Option(inner) => self.is_copy(inner),
-            Type::Result(a, b) => self.is_copy(a) && self.is_copy(b),
-            Type::Borrowed(inner) | Type::Changing(inner) => self.is_copy(inner),
-            Type::Named { name, arguments } => {
-                if let Some(structure) = self.find_structure(name) {
-                    let substitutions: Vec<(String, Type)> = structure
-                        .generics
-                        .iter()
-                        .map(|generic| generic.name.clone())
-                        .zip(arguments.iter().cloned())
-                        .collect();
-                    structure
-                        .fields
-                        .iter()
-                        .all(|field| self.is_copy(&field.ty.substitute(&substitutions)))
-                } else if let Some(choice) = self.find_choice(name) {
-                    let substitutions: Vec<(String, Type)> = choice
-                        .generics
-                        .iter()
-                        .map(|generic| generic.name.clone())
-                        .zip(arguments.iter().cloned())
-                        .collect();
-                    choice.cases.iter().all(|case| {
-                        case.fields
-                            .iter()
-                            .all(|field| self.is_copy(&field.ty.substitute(&substitutions)))
-                    })
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        }
+        is_copy_type(self.interface, &self.catalog, ty)
     }
 
     fn type_is_sendable(&self, ty: &Type) -> bool {
