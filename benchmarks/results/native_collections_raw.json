@@ -1,0 +1,143 @@
+{
+  "native_list": {
+    "workload": "native_list",
+    "exact_output": [
+      "2500150000",
+      "49000",
+      "2000"
+    ],
+    "sushi_execution_ms": [
+      9.231763,
+      8.932223,
+      9.041746,
+      9.690317,
+      8.663967
+    ],
+    "rust_execution_ms": [
+      4.603334,
+      4.582302,
+      4.759523,
+      3.716701,
+      4.08602
+    ],
+    "sushi_min_ms": 8.663967,
+    "sushi_median_ms": 9.041746,
+    "rust_min_ms": 3.716701,
+    "rust_median_ms": 4.582302,
+    "Sushi/Rust_min": 2.3310906634674136,
+    "sushi_compile_ms": 376.002064,
+    "rust_compile_ms": 460.579227,
+    "sushi_executable_bytes": 5527656,
+    "rust_executable_bytes": 4611352,
+    "sushi_peak_rss_kb": 11652,
+    "rust_peak_rss_kb": 11676,
+    "allocation_count": null,
+    "allocation_count_note": "not measured; runtime has no allocation-count instrumentation",
+    "collection_runtime_call_sites": 2
+  },
+  "native_map": {
+    "workload": "native_map",
+    "exact_output": [
+      "1000030000",
+      "10000",
+      "20000"
+    ],
+    "sushi_execution_ms": [
+      16.944281,
+      15.472222,
+      14.666698,
+      14.658698,
+      16.223731
+    ],
+    "rust_execution_ms": [
+      12.331375,
+      11.121494,
+      9.9316,
+      11.286489,
+      11.859839
+    ],
+    "sushi_min_ms": 14.658698,
+    "sushi_median_ms": 15.472222,
+    "rust_min_ms": 9.9316,
+    "rust_median_ms": 11.286489,
+    "Sushi/Rust_min": 1.4759654033589753,
+    "sushi_compile_ms": 450.315352,
+    "rust_compile_ms": 848.969735,
+    "sushi_executable_bytes": 5527744,
+    "rust_executable_bytes": 4633592,
+    "sushi_peak_rss_kb": 11708,
+    "rust_peak_rss_kb": 11660,
+    "allocation_count": null,
+    "allocation_count_note": "not measured; runtime has no allocation-count instrumentation",
+    "collection_runtime_call_sites": 3
+  },
+  "native_nested": {
+    "workload": "native_nested",
+    "exact_output": [
+      "32016000"
+    ],
+    "sushi_execution_ms": [
+      9.508146,
+      9.748651,
+      9.527346,
+      8.546032,
+      9.047652
+    ],
+    "rust_execution_ms": [
+      6.02478,
+      5.666897,
+      5.513376,
+      6.186252,
+      6.101673
+    ],
+    "sushi_min_ms": 8.546032,
+    "sushi_median_ms": 9.508146,
+    "rust_min_ms": 5.513376,
+    "rust_median_ms": 6.02478,
+    "Sushi/Rust_min": 1.550054268020175,
+    "sushi_compile_ms": 460.975672,
+    "rust_compile_ms": 821.482865,
+    "sushi_executable_bytes": 5527840,
+    "rust_executable_bytes": 4632392,
+    "sushi_peak_rss_kb": 11520,
+    "rust_peak_rss_kb": 11668,
+    "allocation_count": null,
+    "allocation_count_note": "not measured; runtime has no allocation-count instrumentation",
+    "collection_runtime_call_sites": 9
+  },
+  "native_map_collisions": {
+    "workload": "native_map_collisions",
+    "exact_output": [
+      "13504500",
+      "3000"
+    ],
+    "sushi_execution_ms": [
+      89.681596,
+      82.771787,
+      88.419789,
+      82.475781,
+      87.679835
+    ],
+    "rust_execution_ms": [
+      40.080029,
+      40.274904,
+      39.730722,
+      41.393864,
+      41.189589
+    ],
+    "sushi_min_ms": 82.475781,
+    "sushi_median_ms": 87.679835,
+    "rust_min_ms": 39.730722,
+    "rust_median_ms": 40.274904,
+    "Sushi/Rust_min": 2.0758691724756475,
+    "sushi_compile_ms": 456.37683,
+    "rust_compile_ms": 684.495566,
+    "sushi_executable_bytes": 5528376,
+    "rust_executable_bytes": 4631352,
+    "sushi_peak_rss_kb": 11900,
+    "rust_peak_rss_kb": 11900,
+    "allocation_count": null,
+    "allocation_count_note": "not measured; runtime has no allocation-count instrumentation",
+    "collection_runtime_call_sites": 2
+  }
+}

@@ -14,6 +14,7 @@ fn valid_ssa_module_verifies() {
         functions: vec![builder.finish()],
         structs: std::collections::BTreeMap::new(),
         enums: std::collections::BTreeMap::new(),
+        struct_generics: std::collections::BTreeMap::new(),
     };
     let verification = verify_module(&module);
     assert!(verification.is_ok(), "{:?}", verification.errors);
@@ -37,6 +38,7 @@ fn branch_blocks_and_types_verify() {
         functions: vec![builder.finish()],
         structs: std::collections::BTreeMap::new(),
         enums: std::collections::BTreeMap::new(),
+        struct_generics: std::collections::BTreeMap::new(),
     };
     let verification = verify_module(&module);
     assert!(verification.is_ok(), "{:?}", verification.errors);
@@ -57,6 +59,7 @@ fn verifier_rejects_misuse_duplicate_definitions_and_bad_terminators() {
         functions: vec![builder.finish()],
         structs: std::collections::BTreeMap::new(),
         enums: std::collections::BTreeMap::new(),
+        struct_generics: std::collections::BTreeMap::new(),
     };
     let verification = verify_module(&module);
     assert!(!verification.is_ok());
@@ -77,9 +80,45 @@ fn verifier_rejects_use_before_definition_and_wrong_return_type() {
         functions: vec![builder.finish()],
         structs: std::collections::BTreeMap::new(),
         enums: std::collections::BTreeMap::new(),
+        struct_generics: std::collections::BTreeMap::new(),
     };
     let verification = verify_module(&module);
     let joined = verification.errors.join("\n");
     assert!(joined.contains("before definition"), "{joined}");
     assert!(joined.contains("does not match"), "{joined}");
+}
+
+#[test]
+fn verifier_rejects_malformed_collection_operands_and_types() {
+    let mut builder = FunctionBuilder::new("bad_collections", Type::Nothing);
+    let whole_capacity = builder.const_int(4, Type::WholeNumber);
+    let list = builder.fresh_value();
+    builder.emit(Instruction::ListWithCapacity {
+        dest: list,
+        capacity: whole_capacity,
+        element: Type::WholeNumber,
+    });
+    let map = builder.fresh_value();
+    builder.emit(Instruction::MapNew {
+        dest: map,
+        key: Type::Text,
+        value: Type::WholeNumber,
+    });
+    let length = builder.fresh_value();
+    builder.emit(Instruction::MapLen {
+        dest: length,
+        map,
+        key: Type::WholeNumber,
+        value: Type::WholeNumber,
+    });
+    builder.terminate(Terminator::Return(None));
+    let module = Module {
+        functions: vec![builder.finish()],
+        structs: std::collections::BTreeMap::new(),
+        enums: std::collections::BTreeMap::new(),
+        struct_generics: std::collections::BTreeMap::new(),
+    };
+    let joined = verify_module(&module).errors.join("\n");
+    assert!(joined.contains("list initial capacity"), "{joined}");
+    assert!(joined.contains("map operand expects"), "{joined}");
 }

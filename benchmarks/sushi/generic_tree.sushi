@@ -1,0 +1,29 @@
+define choice Tree of T
+    case leaf
+    case node with value as T and low as box of Tree of T and high as box of Tree of T
+end
+
+define make_tree with depth as whole number giving Tree of whole number
+    when depth is equal to 0
+        give back Tree.leaf
+    end
+    give back Tree.node(depth, box(make_tree(depth minus 1)), box(make_tree(depth minus 1)))
+end
+
+define fold_tree of T following Addable with seed as T and tree as borrowed Tree of T giving T
+    inspect tree
+    case Tree.leaf
+        give back seed
+    case Tree.node(value, low, high)
+        give back value plus fold_tree(seed, low) plus fold_tree(seed, high)
+    end
+end
+
+define main giving nothing
+    remember acc as whole number = 0
+    repeat for each i from 0 to 99999
+        remember tree = make_tree(6)
+        set acc to acc plus fold_tree(0, tree)
+    end
+    show acc
+end

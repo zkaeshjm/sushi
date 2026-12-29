@@ -1,79 +1,44 @@
 	.text
 	.file	"option.ll"
-	.globl	option_main                     # -- Begin function option_main
+	.globl	__soption_2emain                # -- Begin function __soption_2emain
 	.p2align	4, 0x90
-	.type	option_main,@function
-option_main:                            # @option_main
+	.type	__soption_2emain,@function
+__soption_2emain:                       # @__soption_2emain
 	.cfi_startproc
 # %bb.0:                                # %bb0
+	movl	$1, %eax
+	movl	$2, %ecx
 	xorl	%edi, %edi
-	xorl	%eax, %eax
 	jmp	.LBB0_1
 	.p2align	4, 0x90
-.LBB0_7:                                # %bb11
+.LBB0_4:                                # %bb11
                                         #   in Loop: Header=BB0_1 Depth=1
-	movzbl	%r8b, %r9d
-	shlq	$56, %r9
-	movzbl	%r8b, %r10d
-	shlq	$48, %r10
-	orq	%r9, %r10
-	movzbl	%r8b, %r9d
-	shlq	$40, %r9
-	orq	%r10, %r9
-	movzbl	%r8b, %r8d
-	shlq	$32, %r8
-	orq	%r9, %r8
-	movzbl	%sil, %esi
-	shll	$24, %esi
-	orq	%r8, %rsi
-	movzbl	%dl, %edx
-	shll	$16, %edx
-	orq	%rsi, %rdx
-	movzbl	%cl, %ecx
-	shll	$8, %ecx
-	orq	%rdx, %rcx
-	movzbl	%al, %edx
-	orq	%rcx, %rdx
-	leaq	1(%rdi,%rdx), %rdi
-.LBB0_8:                                # %bb3
+	negq	%rsi
+	andq	%rdx, %rsi
+	leaq	1(%rdi,%rsi), %rdi
+.LBB0_5:                                # %bb3
                                         #   in Loop: Header=BB0_1 Depth=1
-	incq	%rax
-	cmpq	$20000000, %rax                 # imm = 0x1312D00
+	incq	%rcx
+	cmpq	$20000002, %rcx                 # imm = 0x1312D02
 	je	sushi_show_whole@PLT            # TAILCALL
 .LBB0_1:                                # %bb2
                                         # =>This Inner Loop Header: Depth=1
-	testb	$1, %al
-	jne	.LBB0_2
-# %bb.3:                                # %bb6
-                                        #   in Loop: Header=BB0_1 Depth=1
-	movl	$1, %r8d
-                                        # implicit-def: $cl
-                                        # implicit-def: $dl
-                                        # implicit-def: $sil
+	leaq	-2(%rcx), %rdx
+	movl	%edx, %esi
+	andl	$1, %esi
+	movl	$0, %r8d
+	cmoveq	%rax, %r8
 	testq	%r8, %r8
-	jne	.LBB0_5
-	jmp	.LBB0_7
-	.p2align	4, 0x90
-.LBB0_2:                                #   in Loop: Header=BB0_1 Depth=1
-	movq	%rax, %rcx
-	shrq	$8, %rcx
-	movq	%rax, %rdx
-	shrq	$16, %rdx
-	movq	%rax, %rsi
-	shrq	$24, %rsi
-	xorl	%r8d, %r8d
-	testq	%r8, %r8
-	je	.LBB0_7
-.LBB0_5:                                # %bb5
+	je	.LBB0_4
+# %bb.2:                                # %bb2
                                         #   in Loop: Header=BB0_1 Depth=1
-	cmpq	$1, %r8
-	jne	.LBB0_8
-# %bb.6:                                # %bb12
+	je	.LBB0_5
+# %bb.3:                                # %bb12
                                         #   in Loop: Header=BB0_1 Depth=1
-	leaq	2(%rdi,%rax), %rdi
-	jmp	.LBB0_8
+	addq	%rcx, %rdi
+	jmp	.LBB0_5
 .Lfunc_end0:
-	.size	option_main, .Lfunc_end0-option_main
+	.size	__soption_2emain, .Lfunc_end0-__soption_2emain
 	.cfi_endproc
                                         # -- End function
 	.globl	main                            # -- Begin function main
@@ -82,73 +47,38 @@ option_main:                            # @option_main
 main:                                   # @main
 	.cfi_startproc
 # %bb.0:                                # %entry
+	movl	$1, %eax
+	movl	$2, %ecx
 	xorl	%edi, %edi
-	xorl	%eax, %eax
 	jmp	.LBB1_1
 	.p2align	4, 0x90
-.LBB1_7:                                # %bb11.i
+.LBB1_4:                                # %bb11.i
                                         #   in Loop: Header=BB1_1 Depth=1
-	movzbl	%r8b, %r9d
-	shlq	$56, %r9
-	movzbl	%r8b, %r10d
-	shlq	$48, %r10
-	orq	%r9, %r10
-	movzbl	%r8b, %r9d
-	shlq	$40, %r9
-	orq	%r10, %r9
-	movzbl	%r8b, %r8d
-	shlq	$32, %r8
-	orq	%r9, %r8
-	movzbl	%sil, %esi
-	shll	$24, %esi
-	orq	%r8, %rsi
-	movzbl	%dl, %edx
-	shll	$16, %edx
-	orq	%rsi, %rdx
-	movzbl	%cl, %ecx
-	shll	$8, %ecx
-	orq	%rdx, %rcx
-	movzbl	%al, %edx
-	orq	%rcx, %rdx
-	leaq	1(%rdi,%rdx), %rdi
-.LBB1_8:                                # %bb3.i
+	negq	%rsi
+	andq	%rdx, %rsi
+	leaq	1(%rdi,%rsi), %rdi
+.LBB1_5:                                # %bb3.i
                                         #   in Loop: Header=BB1_1 Depth=1
-	incq	%rax
-	cmpq	$20000000, %rax                 # imm = 0x1312D00
-	je	.LBB1_9
+	incq	%rcx
+	cmpq	$20000002, %rcx                 # imm = 0x1312D02
+	je	.LBB1_6
 .LBB1_1:                                # %bb2.i
                                         # =>This Inner Loop Header: Depth=1
-	testb	$1, %al
-	jne	.LBB1_2
-# %bb.3:                                # %bb6.i
-                                        #   in Loop: Header=BB1_1 Depth=1
-	movl	$1, %r8d
-                                        # implicit-def: $cl
-                                        # implicit-def: $dl
-                                        # implicit-def: $sil
+	leaq	-2(%rcx), %rdx
+	movl	%edx, %esi
+	andl	$1, %esi
+	movl	$0, %r8d
+	cmoveq	%rax, %r8
 	testq	%r8, %r8
-	jne	.LBB1_5
-	jmp	.LBB1_7
-	.p2align	4, 0x90
-.LBB1_2:                                #   in Loop: Header=BB1_1 Depth=1
-	movq	%rax, %rcx
-	shrq	$8, %rcx
-	movq	%rax, %rdx
-	shrq	$16, %rdx
-	movq	%rax, %rsi
-	shrq	$24, %rsi
-	xorl	%r8d, %r8d
-	testq	%r8, %r8
-	je	.LBB1_7
-.LBB1_5:                                # %bb5.i
+	je	.LBB1_4
+# %bb.2:                                # %bb2.i
                                         #   in Loop: Header=BB1_1 Depth=1
-	cmpq	$1, %r8
-	jne	.LBB1_8
-# %bb.6:                                # %bb12.i
+	je	.LBB1_5
+# %bb.3:                                # %bb12.i
                                         #   in Loop: Header=BB1_1 Depth=1
-	leaq	2(%rdi,%rax), %rdi
-	jmp	.LBB1_8
-.LBB1_9:                                # %option_main.exit
+	addq	%rcx, %rdi
+	jmp	.LBB1_5
+.LBB1_6:                                # %__soption_2emain.exit
 	pushq	%rax
 	.cfi_def_cfa_offset 16
 	callq	sushi_show_whole@PLT

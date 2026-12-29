@@ -217,9 +217,9 @@ end
     fs::write(&input, source).expect("write source");
     let ir = sushi_driver::emit_llvm_ir(&input).expect("emit ir");
     // Option of whole number: i64 discriminant + 8-byte shared payload storage.
-    assert!(ir.contains("{ i64, [8 x i8] }"), "{ir}");
+    assert!(ir.contains("{ i64, { i64 } }"), "{ir}");
     // Tree: node payload is { i64, ptr, ptr } (24 bytes) in shared storage.
-    assert!(ir.contains("{ i64, [24 x i8] }"), "{ir}");
+    assert!(ir.contains("{ i64, { i64, ptr, ptr } }"), "{ir}");
     // The old per-variant layout is gone.
     assert!(!ir.contains("{ i32, { i64 }, {} }"), "{ir}");
 }

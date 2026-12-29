@@ -744,6 +744,28 @@ impl DebugPrinter {
                 self.expression(collection, indent);
                 self.output.push('\n');
             }
+            RepeatClause::ForEachMap {
+                key,
+                changing_value,
+                value,
+                moving,
+                collection,
+            } => {
+                self.output.push_str("repeat for each key ");
+                self.output.push_str(&key.name);
+                self.output.push_str(" and ");
+                if *changing_value {
+                    self.output.push_str("changing ");
+                }
+                self.output.push_str("value ");
+                self.output.push_str(&value.name);
+                self.output.push_str(" in ");
+                if *moving {
+                    self.output.push_str("moving ");
+                }
+                self.expression(collection, indent);
+                self.output.push('\n');
+            }
             RepeatClause::While { condition } => {
                 self.output.push_str("repeat while ");
                 self.expression(condition, indent);

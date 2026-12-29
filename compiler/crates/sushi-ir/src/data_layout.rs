@@ -11,6 +11,52 @@ use sushi_hir::Type;
 
 use crate::{EnumLayout, variants_for_type};
 
+/// Payload fields with zero-sized `nothing` fields removed.
+#[must_use]
+pub fn payload_fields(fields: &[Type]) -> Vec<Type> {
+    fields
+        .iter()
+        .filter(|ty| !matches!(ty, Type::Nothing))
+        .cloned()
+        .collect()
+}
+
+/// Removes top-level `borrowed` / `changing` view wrappers recursively.
+#[must_use]
+pub fn strip_views(ty: &Type) -> Type {
+    match ty {
+        Type::Borrowed(inner) | Type::Changing(inner) => strip_views(inner),
+        other => other.clone(),
+    }
+}
+
+/// Canonical layout of a list header handle (allocated by the runtime).
+pub const LIST_HEADER_SIZE: u64 = 40;
+/// Canonical alignment of a list header handle.
+pub const LIST_HEADER_ALIGN: u64 = 8;
+/// Canonical layout of a map header handle (allocated by the runtime).
+pub const MAP_HEADER_SIZE: u64 = 88;
+/// Canonical alignment of a map header handle.
+pub const MAP_HEADER_ALIGN: u64 = 8;
+
+/// Layout of one map entry slot.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct MapEntryLayout {
+    /// Byte offset of the key within an entry.
+    pub key_offset: u64,
+    /// Byte offset of the value within an entry.
+    pub value_offset: u64,
+    /// Total size of one entry.
+    pub entry_size: u64,
+    /// Alignment of one entry.
+    pub entry_align: u64,
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    let align = align.max(1);
+    value.div_ceil(align) * align
+}
+
 /// A primitive size/alignment pair in bytes.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PrimLayout {
@@ -105,7 +151,9 @@ impl DataLayout {
             Type::Decimal => Ok(self.decimal),
             Type::Truth => Ok(self.truth),
             Type::Nothing => Ok(self.nothing),
-            Type::Text | Type::RawPointer(_) | Type::Boxed(_) => Ok(self.pointer),
+            Type::Text | Type::RawPointer(_) | Type::Boxed(_) | Type::List(_) | Type::Map(_, _) => {
+                Ok(self.pointer)
+            }
             Type::Borrowed(inner) | Type::Changing(inner) => self.primitive(inner),
             other => Err(format!("type `{other}` has no primitive layout")),
         }
@@ -116,9 +164,12 @@ impl DataLayout {
         &self,
         ty: &Type,
         structs: &BTreeMap<String, Vec<Type>>,
+        struct_generics: &BTreeMap<String, Vec<String>>,
         enums: &BTreeMap<String, EnumLayout>,
         depth: u32,
     ) -> Result<(u64, u64), String> {
+        let stripped = strip_views(ty);
+        let ty = &stripped;
         if depth > 64 {
             return Err(format!("type `{ty}` is recursively sized"));
         }
@@ -129,18 +180,29 @@ impl DataLayout {
             Type::Option(_) | Type::Result(_, _) => {
                 let variants = variants_for_type(enums, ty)
                     .ok_or_else(|| format!("algebraic type `{ty}` has no layout"))?;
-                let (_, max_align) = self.enum_storage(&variants, structs, enums, depth + 1)?;
-                let storage = self.enum_max_storage(&variants, structs, enums, depth + 1)?;
+                let (_, max_align) =
+                    self.enum_storage(&variants, structs, struct_generics, enums, depth + 1)?;
+                let storage =
+                    self.enum_max_storage(&variants, structs, struct_generics, enums, depth + 1)?;
                 let tag_i64 = self.tag_i64(max_align);
                 let tag_size = self.tag_width(tag_i64);
                 Ok((((tag_size + storage).div_ceil(8) * 8), 8))
             }
-            Type::Named { name, .. } => {
-                if let Some(fields) = structs.get(name) {
-                    self.struct_size_align(fields, structs, enums, depth + 1)
+            Type::Named { name, arguments } => {
+                if let Some(fields) =
+                    crate::struct_fields_for(structs, struct_generics, name, arguments)
+                {
+                    self.struct_size_align(&fields, structs, struct_generics, enums, depth + 1)
                 } else if let Some(variants) = variants_for_type(enums, ty) {
-                    let (_, max_align) = self.enum_storage(&variants, structs, enums, depth + 1)?;
-                    let storage = self.enum_max_storage(&variants, structs, enums, depth + 1)?;
+                    let (_, max_align) =
+                        self.enum_storage(&variants, structs, struct_generics, enums, depth + 1)?;
+                    let storage = self.enum_max_storage(
+                        &variants,
+                        structs,
+                        struct_generics,
+                        enums,
+                        depth + 1,
+                    )?;
                     let tag_i64 = self.tag_i64(max_align);
                     let tag_size = self.tag_width(tag_i64);
                     Ok((((tag_size + storage).div_ceil(8) * 8), 8))
@@ -158,6 +220,7 @@ impl DataLayout {
         &self,
         fields: &[Type],
         structs: &BTreeMap<String, Vec<Type>>,
+        struct_generics: &BTreeMap<String, Vec<String>>,
         enums: &BTreeMap<String, EnumLayout>,
         depth: u32,
     ) -> Result<(u64, u64), String> {
@@ -168,7 +231,7 @@ impl DataLayout {
                 continue;
             }
             let (field_size, field_align) =
-                self.type_size_align(field, structs, enums, depth + 1)?;
+                self.type_size_align(field, structs, struct_generics, enums, depth + 1)?;
             if field_size == 0 {
                 continue;
             }
@@ -185,6 +248,7 @@ impl DataLayout {
         &self,
         fields: &[Type],
         structs: &BTreeMap<String, Vec<Type>>,
+        struct_generics: &BTreeMap<String, Vec<String>>,
         enums: &BTreeMap<String, EnumLayout>,
         depth: u32,
     ) -> Result<Vec<(u64, u64, u64)>, String> {
@@ -192,7 +256,7 @@ impl DataLayout {
         let mut size = 0u64;
         for field in fields {
             let (field_size, field_align) =
-                self.type_size_align(field, structs, enums, depth + 1)?;
+                self.type_size_align(field, structs, struct_generics, enums, depth + 1)?;
             if field_size == 0 {
                 offsets.push((size, 0, field_align));
                 continue;
@@ -204,17 +268,46 @@ impl DataLayout {
         Ok(offsets)
     }
 
+    /// Canonical key/value offsets and stride for one map entry.
+    pub fn map_entry_layout(
+        &self,
+        key: &Type,
+        value: &Type,
+        structs: &BTreeMap<String, Vec<Type>>,
+        struct_generics: &BTreeMap<String, Vec<String>>,
+        enums: &BTreeMap<String, EnumLayout>,
+        depth: u32,
+    ) -> Result<MapEntryLayout, String> {
+        let (key_size, key_align) =
+            self.type_size_align(key, structs, struct_generics, enums, depth + 1)?;
+        let (value_size, value_align) =
+            self.type_size_align(value, structs, struct_generics, enums, depth + 1)?;
+        let entry_align = 8u64.max(key_align).max(value_align).max(1);
+        let key_offset = align_up(16, key_align.max(1));
+        let value_offset = align_up(key_offset.saturating_add(key_size), value_align.max(1));
+        let payload_end = value_offset.saturating_add(value_size);
+        let entry_size = align_up(payload_end.max(1), entry_align);
+        Ok(MapEntryLayout {
+            key_offset,
+            value_offset,
+            entry_size,
+            entry_align,
+        })
+    }
+
     /// Max payload size (bytes) over all variants, excluding zero-sized fields.
     pub fn enum_max_storage(
         &self,
         variants: &[Vec<Type>],
         structs: &BTreeMap<String, Vec<Type>>,
+        struct_generics: &BTreeMap<String, Vec<String>>,
         enums: &BTreeMap<String, EnumLayout>,
         depth: u32,
     ) -> Result<u64, String> {
         let mut max = 0u64;
         for variant in variants {
-            let (size, _) = self.struct_size_align(variant, structs, enums, depth + 1)?;
+            let (size, _) =
+                self.struct_size_align(variant, structs, struct_generics, enums, depth + 1)?;
             max = max.max(size);
         }
         Ok(max)
@@ -225,13 +318,15 @@ impl DataLayout {
         &self,
         variants: &[Vec<Type>],
         structs: &BTreeMap<String, Vec<Type>>,
+        struct_generics: &BTreeMap<String, Vec<String>>,
         enums: &BTreeMap<String, EnumLayout>,
         depth: u32,
     ) -> Result<(u64, u64), String> {
         let mut max_size = 0u64;
         let mut max_align = 1u64;
         for variant in variants {
-            let (size, align) = self.struct_size_align(variant, structs, enums, depth + 1)?;
+            let (size, align) =
+                self.struct_size_align(variant, structs, struct_generics, enums, depth + 1)?;
             max_size = max_size.max(size);
             max_align = max_align.max(align);
         }
@@ -251,10 +346,12 @@ impl DataLayout {
         &self,
         variants: &[Vec<Type>],
         structs: &BTreeMap<String, Vec<Type>>,
+        struct_generics: &BTreeMap<String, Vec<String>>,
         enums: &BTreeMap<String, EnumLayout>,
         depth: u32,
     ) -> Result<bool, String> {
-        let (_, max_align) = self.enum_storage(variants, structs, enums, depth + 1)?;
+        let (_, max_align) =
+            self.enum_storage(variants, structs, struct_generics, enums, depth + 1)?;
         Ok(self.tag_i64(max_align))
     }
 
@@ -282,13 +379,39 @@ impl DataLayout {
         &self,
         variants: &[Vec<Type>],
         structs: &BTreeMap<String, Vec<Type>>,
+        struct_generics: &BTreeMap<String, Vec<String>>,
         enums: &BTreeMap<String, EnumLayout>,
         depth: u32,
     ) -> Result<(u64, u64), String> {
-        let (max_size, max_align) = self.enum_storage(variants, structs, enums, depth + 1)?;
+        let (max_size, max_align) =
+            self.enum_storage(variants, structs, struct_generics, enums, depth + 1)?;
         let tag_i64 = self.tag_i64(max_align);
         let tag_size = self.tag_width(tag_i64);
         Ok((((tag_size + max_size).div_ceil(8) * 8), 8))
+    }
+
+    /// Payload fields of the first variant whose (padded) payload struct has
+    /// the maximum size. This typed struct is the shared payload storage, so
+    /// SROA scalarizes per field instead of per byte; smaller variants store
+    /// into its prefix through a `bitcast`.
+    pub fn largest_payload_fields(
+        &self,
+        variants: &[Vec<Type>],
+        structs: &BTreeMap<String, Vec<Type>>,
+        struct_generics: &BTreeMap<String, Vec<String>>,
+        enums: &BTreeMap<String, EnumLayout>,
+        depth: u32,
+    ) -> Result<Option<Vec<Type>>, String> {
+        let mut best: Option<(u64, Vec<Type>)> = None;
+        for variant in variants {
+            let fields = payload_fields(variant);
+            let (size, _) =
+                self.struct_size_align(&fields, structs, struct_generics, enums, depth + 1)?;
+            if best.as_ref().is_none_or(|(best_size, _)| size > *best_size) {
+                best = Some((size, fields));
+            }
+        }
+        Ok(best.map(|(_, fields)| fields))
     }
 
     /// Shared-payload storage field descriptor: (type string fragment, storage
@@ -297,9 +420,11 @@ impl DataLayout {
         &self,
         variants: &[Vec<Type>],
         structs: &BTreeMap<String, Vec<Type>>,
+        struct_generics: &BTreeMap<String, Vec<String>>,
         enums: &BTreeMap<String, EnumLayout>,
     ) -> Result<(String, Option<usize>), String> {
-        let (max_size, max_align) = self.enum_storage(variants, structs, enums, 0)?;
+        let (max_size, max_align) =
+            self.enum_storage(variants, structs, struct_generics, enums, 0)?;
         Ok(self.storage_type(max_size, max_align))
     }
 }
@@ -309,6 +434,9 @@ mod tests {
     use super::*;
 
     fn empty_structs() -> BTreeMap<String, Vec<Type>> {
+        BTreeMap::new()
+    }
+    fn empty_generics() -> BTreeMap<String, Vec<String>> {
         BTreeMap::new()
     }
     fn empty_enums() -> BTreeMap<String, EnumLayout> {
@@ -321,27 +449,33 @@ mod tests {
         let structs = empty_structs();
         let enums = empty_enums();
         assert_eq!(
-            dl.type_size_align(&Type::WholeNumber, &structs, &enums, 0),
+            dl.type_size_align(&Type::WholeNumber, &structs, &empty_generics(), &enums, 0),
             Ok((8, 8))
         );
         assert_eq!(
-            dl.type_size_align(&Type::SmallWholeNumber, &structs, &enums, 0),
+            dl.type_size_align(
+                &Type::SmallWholeNumber,
+                &structs,
+                &empty_generics(),
+                &enums,
+                0
+            ),
             Ok((4, 4))
         );
         assert_eq!(
-            dl.type_size_align(&Type::Byte, &structs, &enums, 0),
+            dl.type_size_align(&Type::Byte, &structs, &empty_generics(), &enums, 0),
             Ok((1, 1))
         );
         assert_eq!(
-            dl.type_size_align(&Type::Nothing, &structs, &enums, 0),
+            dl.type_size_align(&Type::Nothing, &structs, &empty_generics(), &enums, 0),
             Ok((0, 1))
         );
         assert_eq!(
-            dl.type_size_align(&Type::Text, &structs, &enums, 0),
+            dl.type_size_align(&Type::Text, &structs, &empty_generics(), &enums, 0),
             Ok((8, 8))
         );
         assert_eq!(
-            dl.type_size_align(&Type::Decimal, &structs, &enums, 0),
+            dl.type_size_align(&Type::Decimal, &structs, &empty_generics(), &enums, 0),
             Ok((8, 8))
         );
     }
@@ -353,11 +487,11 @@ mod tests {
         let enums = empty_enums();
         let fields = vec![Type::Byte, Type::WholeNumber, Type::SmallWholeNumber];
         assert_eq!(
-            dl.struct_size_align(&fields, &structs, &enums, 0),
+            dl.struct_size_align(&fields, &structs, &empty_generics(), &enums, 0),
             Ok((24, 8))
         );
         let offsets = dl
-            .struct_field_offsets(&fields, &structs, &enums, 0)
+            .struct_field_offsets(&fields, &structs, &empty_generics(), &enums, 0)
             .expect("offsets");
         assert_eq!(offsets[0].0, 0); // byte
         assert_eq!(offsets[1].0, 8); // i64 aligned
@@ -370,13 +504,20 @@ mod tests {
         let structs = empty_structs();
         let enums = empty_enums();
         let ty = Type::Option(Box::new(Type::WholeNumber));
-        assert_eq!(dl.type_size_align(&ty, &structs, &enums, 0), Ok((16, 8)));
+        assert_eq!(
+            dl.type_size_align(&ty, &structs, &empty_generics(), &enums, 0),
+            Ok((16, 8))
+        );
         let variants = variants_for_type(&enums, &ty).expect("variants");
-        let (ty_string, storage_field) = dl
-            .enum_storage_type(&variants, &structs, &enums)
-            .expect("storage");
-        assert_eq!(ty_string, "{ i64, [8 x i8] }");
-        assert_eq!(storage_field, Some(1));
+        // Shared payload storage is the typed struct of the largest variant.
+        let largest = dl
+            .largest_payload_fields(&variants, &structs, &empty_generics(), &enums, 0)
+            .expect("largest payload");
+        assert_eq!(largest, Some(vec![Type::WholeNumber]));
+        let (size, align) = dl
+            .enum_full_size(&variants, &structs, &empty_generics(), &enums, 0)
+            .expect("size");
+        assert_eq!((size, align), (16, 8));
     }
 
     #[test]
@@ -387,7 +528,7 @@ mod tests {
         let ty = Type::Option(Box::new(Type::Nothing));
         let variants = variants_for_type(&enums, &ty).expect("variants");
         let (ty_string, storage_field) = dl
-            .enum_storage_type(&variants, &structs, &enums)
+            .enum_storage_type(&variants, &structs, &empty_generics(), &enums)
             .expect("storage");
         assert_eq!(ty_string, "{ i32 }");
         assert_eq!(storage_field, None);

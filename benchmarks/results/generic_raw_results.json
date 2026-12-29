@@ -1,0 +1,182 @@
+{
+  "generic_ops": {
+    "stdout": "4500001500000\n",
+    "variants": {
+      "generic_sushi": {
+        "runs_ms": [
+          7.468474,
+          7.945994,
+          7.959859,
+          5.408604,
+          7.139245
+        ],
+        "min_ms": 5.408604,
+        "median_ms": 7.468474,
+        "maxrss_kb": 11980,
+        "binary_bytes": 5508344
+      },
+      "concrete_sushi": {
+        "runs_ms": [
+          7.666703,
+          6.958789,
+          7.495439,
+          7.396771,
+          7.748561
+        ],
+        "min_ms": 6.958789,
+        "median_ms": 7.495439,
+        "maxrss_kb": 11868,
+        "binary_bytes": 5508200
+      },
+      "rust": {
+        "runs_ms": [
+          1.877087,
+          1.895041,
+          1.823389,
+          1.855855,
+          1.824697
+        ],
+        "min_ms": 1.823389,
+        "median_ms": 1.855855,
+        "maxrss_kb": 11956,
+        "binary_bytes": 4607472
+      }
+    },
+    "sizes_bytes": {
+      "generic_sushi": 5508344,
+      "concrete_sushi": 5508200,
+      "rust": 4607472
+    },
+    "generic_instances_before_opt": [
+      "__s____sushi__mono____16x67656e657269635f6f70732e77726170__1__w",
+      "__s____sushi__mono____20x67656e657269635f6f70732e6964656e74697479__1__w",
+      "__s____sushi__mono____21x67656e657269635f6f70732e737761705f70616972__2__ww",
+      "__s____sushi__mono____21x67656e657269635f6f70732e756e777261705f6f72__1__w"
+    ],
+    "generic_instances_after_opt": [
+      "__s____sushi__mono____16x67656e657269635f6f70732e77726170__1__w",
+      "__s____sushi__mono____20x67656e657269635f6f70732e6964656e74697479__1__w",
+      "__s____sushi__mono____21x67656e657269635f6f70732e737761705f70616972__2__ww",
+      "__s____sushi__mono____21x67656e657269635f6f70732e756e777261705f6f72__1__w"
+    ],
+    "generic_called_symbols": [
+      "abort",
+      "sushi_show_whole"
+    ],
+    "generic_allocation_like_calls": [],
+    "concrete_called_symbols": [
+      "abort",
+      "sushi_show_whole"
+    ],
+    "concrete_allocation_like_calls": [],
+    "rust_called_symbols": [
+      "_RINvNtNtCsgS5PnzgE3Z5_3std3sys9backtrace28___rust_begin_short_backtraceFEuuECsa2wGr3An5GI_11generic_ops",
+      "_RNvNtCsgS5PnzgE3Z5_3std2rt19lang_start_internal",
+      "_RNvNtNtCsgS5PnzgE3Z5_3std2io5stdio6__print"
+    ],
+    "rust_allocation_like_calls": [],
+    "rust_asm_bytes": 5955
+  },
+  "generic_tree": {
+    "stdout": "12000000\n",
+    "variants": {
+      "generic_sushi": {
+        "runs_ms": [
+          972.371947,
+          851.152241,
+          988.234396,
+          974.06987,
+          960.825096
+        ],
+        "min_ms": 851.152241,
+        "median_ms": 972.371947,
+        "maxrss_kb": 11924,
+        "binary_bytes": 5508352
+      },
+      "concrete_sushi": {
+        "runs_ms": [
+          976.998862,
+          642.406687,
+          1012.692428,
+          1034.097366,
+          979.379162
+        ],
+        "min_ms": 642.406687,
+        "median_ms": 979.379162,
+        "maxrss_kb": 11968,
+        "binary_bytes": 5508304
+      },
+      "rust": {
+        "runs_ms": [
+          783.51488,
+          856.869256,
+          747.895773,
+          847.271268,
+          775.535162
+        ],
+        "min_ms": 747.895773,
+        "median_ms": 783.51488,
+        "maxrss_kb": 12020,
+        "binary_bytes": 4609048
+      }
+    },
+    "sizes_bytes": {
+      "generic_sushi": 5508352,
+      "concrete_sushi": 5508304,
+      "rust": 4609048
+    },
+    "generic_instances_before_opt": [
+      "__s____sushi__mono____22x67656e657269635f747265652e666f6c645f74726565__1__w"
+    ],
+    "generic_instances_after_opt": [
+      "__s____sushi__mono____22x67656e657269635f747265652e666f6c645f74726565__1__w"
+    ],
+    "generic_called_symbols": [
+      "__s____sushi__mono____22x67656e657269635f747265652e666f6c645f74726565__1__w",
+      "__sdrop__Named______name______generic__tree__Tree______arguments______WholeNumber______",
+      "__sgeneric__tree_2emake__tree",
+      "abort",
+      "sushi_alloc_box",
+      "sushi_free_box",
+      "sushi_show_whole"
+    ],
+    "generic_allocation_like_calls": [
+      "sushi_alloc_box"
+    ],
+    "concrete_called_symbols": [
+      "__sconcrete__tree_2efold__tree",
+      "__sconcrete__tree_2emake__tree",
+      "__sdrop__Named______name______concrete__tree__ConcreteTree______arguments____________",
+      "abort",
+      "sushi_alloc_box",
+      "sushi_free_box",
+      "sushi_show_whole"
+    ],
+    "concrete_allocation_like_calls": [
+      "sushi_alloc_box"
+    ],
+    "rust_called_symbols": [
+      "_RINvCsc6juIlk6qTw_12generic_tree9fold_treexEB2_",
+      "_RINvNtCs94eATGASGt5_4core3ptr9drop_glueINtCsc6juIlk6qTw_12generic_tree4TreexEEBE_",
+      "_RINvNtCs94eATGASGt5_4core3ptr9drop_glueINtNtCshFfFXSTVTi9_5alloc5boxed3BoxINtCsc6juIlk6qTw_12generic_tree4TreexEEEB1d_",
+      "_RINvNtNtCsgS5PnzgE3Z5_3std3sys9backtrace28___rust_begin_short_backtraceFEuuECsc6juIlk6qTw_12generic_tree",
+      "_RNvCs3G7pDRQHpOl_7___rustc12___rust_alloc",
+      "_RNvCs3G7pDRQHpOl_7___rustc14___rust_dealloc",
+      "_RNvCs3G7pDRQHpOl_7___rustc35___rust_no_alloc_shim_is_unstable_v2",
+      "_RNvCsc6juIlk6qTw_12generic_tree9make_tree",
+      "_RNvNtCs94eATGASGt5_4core9panicking16panic_in_cleanup",
+      "_RNvNtCsgS5PnzgE3Z5_3std2rt19lang_start_internal",
+      "_RNvNtCshFfFXSTVTi9_5alloc5alloc18handle_alloc_error",
+      "_RNvNtNtCsgS5PnzgE3Z5_3std2io5stdio6__print",
+      "_Unwind_Resume"
+    ],
+    "rust_allocation_like_calls": [
+      "_RINvNtCs94eATGASGt5_4core3ptr9drop_glueINtNtCshFfFXSTVTi9_5alloc5boxed3BoxINtCsc6juIlk6qTw_12generic_tree4TreexEEEB1d_",
+      "_RNvCs3G7pDRQHpOl_7___rustc12___rust_alloc",
+      "_RNvCs3G7pDRQHpOl_7___rustc14___rust_dealloc",
+      "_RNvCs3G7pDRQHpOl_7___rustc35___rust_no_alloc_shim_is_unstable_v2",
+      "_RNvNtCshFfFXSTVTi9_5alloc5alloc18handle_alloc_error"
+    ],
+    "rust_asm_bytes": 17386
+  }
+}

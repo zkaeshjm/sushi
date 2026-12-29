@@ -1,0 +1,22 @@
+define main giving nothing
+    remember groups as list of list of whole number = new_list(0)
+    remember by_id as map from whole number to list of whole number = new_map()
+    repeat for each i from 1 to 4000
+        remember group as list of whole number = [i, i plus 1]
+        groups.push(group)
+        remember map_group as list of whole number = [i, i plus 1]
+        remember replaced = by_id.insert(i, map_group)
+    end
+    remember total = 0
+    repeat for each group in groups
+        repeat for each value in group
+            set total to total plus value
+        end
+    end
+    repeat for each key id and value group in by_id
+        repeat for each value in group
+            set total to total plus value
+        end
+    end
+    show total
+end

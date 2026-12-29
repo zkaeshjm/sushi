@@ -1,0 +1,5 @@
+workload	generic_sushi_min_ms	generic_sushi_median_ms	concrete_sushi_min_ms	concrete_sushi_median_ms	rust_min_ms	rust_median_ms	concrete_sushi_over_generic_sushi	rust_over_generic_sushi	generic_sushi_maxrss_kb	concrete_sushi_maxrss_kb	rust_maxrss_kb	generic_sushi_bytes	concrete_sushi_bytes	rust_bytes
+generic_ops	5.409	7.468	6.959	7.495	1.823	1.856	1.29	0.34	11980	11868	11956	5508344	5508200	4607472
+generic_tree	851.152	972.372	642.407	979.379	747.896	783.515	0.75	0.88	11924	11968	12020	5508352	5508304	4609048
+
+Times are wall-clock milliseconds for one complete process execution (min and median of 5 runs after one warm-up). Ratios are numerator/denominator: concrete_sushi_over_generic_sushi = concrete_min / generic_min, rust_over_generic_sushi = rust_min / generic_min.

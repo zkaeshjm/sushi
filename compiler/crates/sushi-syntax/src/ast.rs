@@ -1097,6 +1097,19 @@ pub enum RepeatClause {
         /// The iterated collection expression.
         collection: Expression,
     },
+    /// `for each key name and [changing] value name in [moving] expression`
+    ForEachMap {
+        /// The key loop binding.
+        key: Identifier,
+        /// Whether the value loop variable writes through the entry view.
+        changing_value: bool,
+        /// The value loop binding.
+        value: Identifier,
+        /// Whether the iterated map is moved into the loop.
+        moving: bool,
+        /// The iterated map expression.
+        collection: Expression,
+    },
     /// `while condition`
     While {
         /// The loop condition expression.

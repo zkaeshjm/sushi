@@ -30,9 +30,10 @@ themselves be choices, options, results, structures or generic type parameters.
   an unknown case is `E0302`; a wrong case argument count is diagnosed during type
   checking (`E0303` for pattern arity, `E0300` for mismatched value arity/types).
 - Generic choices (`define choice Pair of A, B`) are instantiated at construction
-  and pattern matching by substituting type parameters in case payloads. Simple
-  generic choices lower natively; generic monomorphization beyond the existing
-  type-argument substitution remains the Phase 4.5 work item.
+  and pattern matching by substituting type parameters in case payloads. Concrete
+  generic instances (functions, structures and choices, including nested and
+  recursive generic choices) are monomorphized by `sushi-mono` and lower natively;
+  see `architecture/monomorphization.md`.
 - Recursive choices must place recursion behind `box`, `list`, `map`, `shared`, or an
   arena handle. The parser, type checker and ownership checker accept such examples,
   but box/collection native lowering is still outside this milestone's subset.
@@ -218,12 +219,17 @@ storage:
   payload needs alignment > 4 (i.e. whenever any payload is/contains an `i64`,
   `double`, pointer, box or nested enum whose own alignment is 8). Widening keeps
   the shared storage at an 8-byte offset from a struct whose natural alignment is 8.
-- Payload storage is a single byte array of size `N` = the maximum over variants of
-  the size of that variant's non-`nothing` payload struct, computed with standard
-  struct padding and the target (x86-64 SysV) layout; `N = 0` means no storage field
-  at all. Every variant's payload is written into the same storage via a `bitcast`
-  to that variant's payload struct type, so inactive variants are never read and
-  only the active payload is ever destroyed.
+- Payload storage is the **typed payload struct of the largest variant** (size
+  `N` = the maximum over variants of the padded payload size, computed with
+  standard struct padding and the target x86-64 SysV layout); `N = 0` means no
+  storage field at all. Every variant's payload is written into the shared storage
+  via a `bitcast` to that variant's payload struct type, so inactive variants are
+  never read and only the active payload is ever destroyed. The scratch slot is
+  **zero-initialized** before construction, so trailing bytes of a smaller
+  variant are defined (no uninitialized payload reads), and LLVM SROA scalarizes
+  the storage per typed field instead of per byte — which measurably restores
+  most of the performance lost by the earlier byte-array layout (see
+  `benchmarks/README.md`).
 - `nothing` payload fields are zero-sized: they are removed from payload structs,
   from `MakeVariant` field lists and from `VariantField` indices; `option of nothing`
   and `result of nothing or E` use `{ i64 }`/`{ i32 }` with no storage.
@@ -300,15 +306,29 @@ origin to be live on every path; frees require it not to be freed or moved on an
 path. Diagnostics name the invalid operation, the originating allocation and
 whether the lifetime is definitely or potentially invalid.
 
-**Conservative limitations.** Box values whose allocation cannot be statically
-identified (function parameters, `VariantField`-extracted payloads, `Load`-derived
-inner boxes) are tracked per-value; aliasing between such values is not fully
-connected, so the verifier may under-report double-frees through them (the language
-ownership rules already prevent those programs). The verifier proves, for
-well-formed lowering, that (a) a box is never dereferenced after its allocation is
-definitely or maybe freed, (b) no allocation is freed twice on any path, and (c)
-freed/moved values never reach calls or returns. It does not model heap contents
-across functions or interprocedural freeing.
+**Allocation identity and provenance.** Each `AllocBox` introduces a fresh
+allocation identity (distinct from the SSA `ValueId`). The identity survives
+`Copy`, `MoveOut`, slot `Load`/`Store`, `VariantField` payloads and nested box
+derefs; `FreeBox` invalidates it; reinitializing a slot creates a new identity even
+when the slot is reused. Provenance is a set of identities per value; box slots
+carry a may-set so branch/loop joins merge slot contents conservatively; unknown
+provenance is an explicit fresh per-value tag (copies of an unknown share the tag).
+
+**Interprocedural ownership contracts.** Function summaries are derived from
+signatures: `Boxed` parameters are owned (consumed), borrowed box views keep the
+caller's ownership, box results are returned-owned, and calls to external or
+unverified functions are conservative (the allocation may be freed or retained, so
+later uses are rejected as possibly invalid). Recursive summaries are
+signature-derived and converge trivially.
+
+**Conservative limitations.** Unknown-provenance cross-value aliasing is
+under-reported; interprocedural freeing is modeled only through summaries, not
+callee body analysis; a loop that re-executes the same `AllocBox` reuses its
+abstract identity (reset to Live on re-allocation); flag-guarded drop glue is
+trusted by construction. The verifier proves, for well-formed lowering, that (a) a
+box is never dereferenced after its allocation is definitely or maybe freed, (b) no
+allocation is freed twice on any path, (c) freed/moved values never reach calls or
+returns, and (d) owned/borrowed box arguments follow their signature contract.
 
 ## 6. Known limitations in this milestone
 ## 6. Known limitations in this milestone
@@ -323,8 +343,10 @@ across functions or interprocedural freeing.
 - Guards are read-only and use the `guarded by` syntax; they cannot move non-Copy
   bindings. Guards are conservatively excluded from exhaustiveness coverage even if
   the condition is a constant `true`.
-- Copyable payloads are matched by value; generic choices work through existing
-  substitution but full monomorphization and stdlib generic choices are future work.
+- Copyable payloads are matched by value; generic choices are monomorphized per
+  concrete type (`sushi-mono`) and payload-free generic case values infer their
+  arguments from expected-type context. Standard-library generic choices remain
+  future work.
 - Temporary cleanup is implemented for algebraic inspect scrutinees and fallback
   builtins; arbitrary expression temporary cleanup for non-algebraic heap values is
   governed by the existing native-subset limitations.

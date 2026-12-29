@@ -25,8 +25,9 @@ Included in v0.1:
   inheritance, no default methods), static dispatch by monomorphization, bounded
   generics, operator overloading through listed contracts, constants, modules,
   visibility, FFI `external` declarations.
-- Memory model: ownership/moves/drops, `Copy`, `Cloneable`, `Cleanup`, non-lexical
-  borrows with elision, `box`, `shared T` (non-atomic/atomic RC), scratch regions,
+- Memory model: ownership/moves/drops, `Copy`, `Cloneable`, `Cleanup`, borrow checking
+  with elision (stored results conservatively retained through local scope), `box`,
+  `shared T` (non-atomic/atomic RC), scratch regions,
   `Arena of T` + `Handle of T`, `raw pointer` in unsafe.
 - Standard modules: `mathematics`, `strings`, `filesystem`, `networking`, `threads`,
   `synchronization`, `channels`, `arenas`, plus prelude collection methods.

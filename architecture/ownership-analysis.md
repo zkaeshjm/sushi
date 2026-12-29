@@ -222,14 +222,23 @@ runtime error after printing a message (traps do not run destructors). See
   `sushi_ir::DataLayout` (x86-64 SysV); unsupported targets are rejected by the
   driver and the emitted LLVM module pins the target datalayout/triple.
 - The SIR box-liveness verifier is a forward CFG fixpoint over
-  `Uninit/Live/Freed/Moved/MaybeFreed` with pointer-provenance tracking through
-  copies, box deref, variant payloads and calls. It rejects dereferences of
-  definitely or possibly freed allocations, double frees (including on separate
-  branches or across loop iterations), and passing freed/moved boxes to calls or
-  returns. It is conservative: unknown-provenance values (parameters, extracted
-  payloads) are tracked per-value, so inter-provenance aliasing is under-reported;
-  interprocedural heap freeing is not modeled. See `architecture/algebraic-types.md`
-  §5.2.
+  `Uninit/Live/Freed/Moved/MaybeFreed` keyed by explicit allocation identities
+  (distinct from SSA `ValueId`s; each `AllocBox` gets a fresh identity, copies and
+  slot loads preserve it, `FreeBox` invalidates it, reinitialization creates a new
+  identity). Provenance is a set of identities per value; box slots record a
+  may-set so branch/loop joins merge slot contents conservatively and unknown
+  provenance is represented explicitly as fresh per-value tags. Calls use
+  signature-derived ownership summaries: owned box arguments are consumed,
+  borrowed box arguments stay live, returned boxes are owned, and calls to
+  functions without a verified summary are conservative (the allocation may be
+  freed or retained). The verifier rejects dereferences of definitely or possibly
+  freed allocations, double frees (including through different aliases and across
+  branches/loops), and passing freed/moved boxes to calls or returns. It remains
+  conservative: unknown-provenance cross-value aliasing is under-reported,
+  interprocedural heap freeing is modeled only through summaries (not body
+  analysis), and loop re-execution of the same `AllocBox` reuses its abstract
+  identity (reset to Live on re-allocation). See
+  `architecture/algebraic-types.md` §5.2.
 
 ## 8. Known v1 limitations
 

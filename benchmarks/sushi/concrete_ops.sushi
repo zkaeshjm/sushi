@@ -1,0 +1,42 @@
+define structure ConcretePair
+    first is whole number
+    second is whole number
+end
+
+define choice ConcreteMaybe
+    case empty
+    case full with value as whole number
+end
+
+define identity_concrete with value as whole number giving whole number
+    give back value
+end
+
+define swap_concrete with pair as ConcretePair giving ConcretePair
+    give back ConcretePair(first = pair.second, second = pair.first)
+end
+
+define wrap_concrete with value as whole number giving ConcreteMaybe
+    give back ConcreteMaybe.full(value)
+end
+
+define unwrap_concrete with fallback as whole number and value as borrowed ConcreteMaybe giving whole number
+    inspect value
+    case ConcreteMaybe.empty
+        give back fallback
+    case ConcreteMaybe.full(inner)
+        give back inner
+    end
+end
+
+define main giving nothing
+    remember acc as whole number = 0
+    repeat for each i from 0 to 2999999
+        remember pair = ConcretePair(first = i, second = i plus 1)
+        remember swapped = swap_concrete(pair)
+        remember wrapped as ConcreteMaybe = wrap_concrete(identity_concrete(swapped.first))
+        remember value = unwrap_concrete(0, wrapped)
+        set acc to acc plus value
+    end
+    show acc
+end

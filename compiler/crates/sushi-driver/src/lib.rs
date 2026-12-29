@@ -12,8 +12,9 @@ use sushi_diagnostics::{DiagnosticBag, HumanRenderer};
 use sushi_hir::ModuleInterface;
 use sushi_hir::collect_module_interface;
 use sushi_lower::lower_module;
+use sushi_mono::{MonoProgram, monomorphize};
 use sushi_opt::optimize_module;
-use sushi_ownership::check_ownership;
+use sushi_ownership::{check_ownership, check_ownership_instance};
 use sushi_source::SourceMap;
 use sushi_syntax::ast::Module;
 use sushi_syntax::parse_file;
@@ -100,11 +101,34 @@ fn load_module(
         stack.remove(&canonical_path);
         return Err(message);
     }
+    let mono = match monomorphize(&parsed.module, &interface, catalog, &typed) {
+        Ok(mono) => mono,
+        Err(diagnostics) => {
+            let message = render_parse_failure(&context.sources, &diagnostics);
+            stack.remove(&canonical_path);
+            return Err(message);
+        }
+    };
     let owned = check_ownership(&parsed.module, &interface, catalog, &typed);
     if owned.diagnostics.iter().next().is_some() {
         let message = render_parse_failure(&context.sources, &owned.diagnostics);
         stack.remove(&canonical_path);
         return Err(message);
+    }
+    for instance in mono.instances() {
+        let owned = check_ownership_instance(
+            &parsed.module,
+            &interface,
+            catalog,
+            &typed,
+            &instance.canonical,
+            &instance.substitutions,
+        );
+        if owned.diagnostics.iter().next().is_some() {
+            let message = render_parse_failure(&context.sources, &owned.diagnostics);
+            stack.remove(&canonical_path);
+            return Err(message);
+        }
     }
     stack.remove(&canonical_path);
     Ok((parsed.module, interface))
@@ -115,6 +139,7 @@ struct Frontend {
     interface: ModuleInterface,
     catalog: BTreeMap<String, ModuleInterface>,
     typed: TypedProgram,
+    mono: MonoProgram,
 }
 
 fn target_data_layout() -> Result<sushi_ir::DataLayout, String> {
@@ -188,15 +213,35 @@ fn analyse(input: &Path) -> Result<Frontend, String> {
     if typed.diagnostics.iter().next().is_some() {
         return Err(render_parse_failure(&context.sources, &typed.diagnostics));
     }
+    let mono = match monomorphize(&parsed.module, &interface, &catalog, &typed) {
+        Ok(mono) => mono,
+        Err(diagnostics) => {
+            return Err(render_parse_failure(&context.sources, &diagnostics));
+        }
+    };
     let owned = check_ownership(&parsed.module, &interface, &catalog, &typed);
     if owned.diagnostics.iter().next().is_some() {
         return Err(render_parse_failure(&context.sources, &owned.diagnostics));
+    }
+    for instance in mono.instances() {
+        let owned = check_ownership_instance(
+            &parsed.module,
+            &interface,
+            &catalog,
+            &typed,
+            &instance.canonical,
+            &instance.substitutions,
+        );
+        if owned.diagnostics.iter().next().is_some() {
+            return Err(render_parse_failure(&context.sources, &owned.diagnostics));
+        }
     }
     Ok(Frontend {
         module: parsed.module,
         interface,
         catalog,
         typed,
+        mono,
     })
 }
 
@@ -208,7 +253,12 @@ pub fn check_file(input: &Path) -> Result<(), String> {
 /// Lowers a source file to verified SIR, returning textual LLVM IR.
 pub fn emit_llvm_ir(input: &Path) -> Result<String, String> {
     let frontend = analyse(input)?;
-    let mut ir = lower_module(&frontend.module, &frontend.interface, &frontend.typed)?;
+    let mut ir = lower_module(
+        &frontend.module,
+        &frontend.interface,
+        &frontend.typed,
+        &frontend.mono,
+    )?;
     let verification = sushi_ir::verify_module(&ir);
     if !verification.is_ok() {
         return Err(format!(

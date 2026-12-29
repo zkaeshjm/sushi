@@ -206,6 +206,38 @@ impl Type {
         }
     }
 
+    /// Returns whether this type still contains an unresolved type parameter,
+    /// `Self`, inference variable or error sentinel.
+    #[must_use]
+    pub fn contains_unresolved(&self) -> bool {
+        match self {
+            Self::Parameter(_) | Self::SelfType | Self::Variable(_) | Self::Error => true,
+            Self::List(inner)
+            | Self::Boxed(inner)
+            | Self::Option(inner)
+            | Self::Shared(inner)
+            | Self::Borrowed(inner)
+            | Self::Changing(inner)
+            | Self::RawPointer(inner)
+            | Self::Arena(inner)
+            | Self::Handle(inner)
+            | Self::Lock(inner)
+            | Self::ChannelSender(inner)
+            | Self::ChannelReceiver(inner)
+            | Self::ChannelPair(inner)
+            | Self::ThreadHandle(inner) => inner.contains_unresolved(),
+            Self::Array(inner, _) => inner.contains_unresolved(),
+            Self::Map(key, value) | Self::Result(key, value) => {
+                key.contains_unresolved() || value.contains_unresolved()
+            }
+            Self::Function { parameters, result } => {
+                parameters.iter().any(Self::contains_unresolved) || result.contains_unresolved()
+            }
+            Self::Named { arguments, .. } => arguments.iter().any(Self::contains_unresolved),
+            _ => false,
+        }
+    }
+
     /// Returns whether inference variables appear in this type.
     #[must_use]
     pub fn has_variable(&self) -> bool {

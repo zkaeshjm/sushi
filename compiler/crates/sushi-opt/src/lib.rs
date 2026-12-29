@@ -382,11 +382,79 @@ fn eliminate_dead_code(function: &mut Function) -> usize {
                     Instruction::AllocBox { value, .. } | Instruction::FreeBox { value } => {
                         used.insert(*value);
                     }
+                    Instruction::ListLen { list, .. }
+                    | Instruction::ListCapacity { list, .. }
+                    | Instruction::ListPop { list, .. }
+                    | Instruction::ListPopFront { list, .. }
+                    | Instruction::ListClear { list, .. }
+                    | Instruction::ListDestroy { list, .. }
+                    | Instruction::ListClone { list, .. } => {
+                        used.insert(*list);
+                    }
+                    Instruction::ListGetPtr { list, index, .. }
+                    | Instruction::ListGetOption { list, index, .. }
+                    | Instruction::ListRemoveAt { list, index, .. } => {
+                        used.insert(*list);
+                        used.insert(*index);
+                    }
+                    Instruction::ListPush { list, value, .. } => {
+                        used.insert(*list);
+                        used.insert(*value);
+                    }
+                    Instruction::ListInsertAt {
+                        list, index, value, ..
+                    } => {
+                        used.insert(*list);
+                        used.insert(*index);
+                        used.insert(*value);
+                    }
+                    Instruction::ListWithCapacity { capacity, .. } => {
+                        used.insert(*capacity);
+                    }
+                    Instruction::MapLen { map, .. }
+                    | Instruction::MapClone { map, .. }
+                    | Instruction::MapCapacity { map, .. }
+                    | Instruction::MapClear { map, .. }
+                    | Instruction::MapDestroy { map, .. } => {
+                        used.insert(*map);
+                    }
+                    Instruction::MapContains {
+                        map, key_operand, ..
+                    }
+                    | Instruction::MapGetOption {
+                        map, key_operand, ..
+                    }
+                    | Instruction::MapRemove {
+                        map, key_operand, ..
+                    } => {
+                        used.insert(*map);
+                        used.insert(*key_operand);
+                    }
+                    Instruction::MapInsert {
+                        map,
+                        key_operand,
+                        value_operand,
+                        ..
+                    } => {
+                        used.insert(*map);
+                        used.insert(*key_operand);
+                        used.insert(*value_operand);
+                    }
+                    Instruction::MapSlotState { map, index, .. }
+                    | Instruction::MapSlotKeyPtr { map, index, .. }
+                    | Instruction::MapSlotValuePtr { map, index, .. }
+                    | Instruction::MapTakeSlotKey { map, index, .. }
+                    | Instruction::MapTakeSlotValue { map, index, .. } => {
+                        used.insert(*map);
+                        used.insert(*index);
+                    }
                     Instruction::ConstInt { .. }
                     | Instruction::ConstTruth { .. }
                     | Instruction::ConstText { .. }
                     | Instruction::ConstDecimal { .. }
-                    | Instruction::Alloca { .. } => {}
+                    | Instruction::Alloca { .. }
+                    | Instruction::ListNew { .. }
+                    | Instruction::MapNew { .. } => {}
                 }
             }
             match &block.terminator {
@@ -426,7 +494,36 @@ fn eliminate_dead_code(function: &mut Function) -> usize {
                 | Instruction::EndBorrow { .. }
                 | Instruction::DropPlace { .. }
                 | Instruction::AllocBox { .. }
-                | Instruction::FreeBox { .. } => true,
+                | Instruction::FreeBox { .. }
+                | Instruction::ListNew { .. }
+                | Instruction::ListWithCapacity { .. }
+                | Instruction::ListLen { .. }
+                | Instruction::ListCapacity { .. }
+                | Instruction::ListGetPtr { .. }
+                | Instruction::ListGetOption { .. }
+                | Instruction::ListPush { .. }
+                | Instruction::ListPop { .. }
+                | Instruction::ListPopFront { .. }
+                | Instruction::ListInsertAt { .. }
+                | Instruction::ListRemoveAt { .. }
+                | Instruction::ListClear { .. }
+                | Instruction::ListDestroy { .. }
+                | Instruction::ListClone { .. }
+                | Instruction::MapNew { .. }
+                | Instruction::MapLen { .. }
+                | Instruction::MapContains { .. }
+                | Instruction::MapGetOption { .. }
+                | Instruction::MapInsert { .. }
+                | Instruction::MapRemove { .. }
+                | Instruction::MapClear { .. }
+                | Instruction::MapDestroy { .. }
+                | Instruction::MapClone { .. }
+                | Instruction::MapCapacity { .. }
+                | Instruction::MapSlotState { .. }
+                | Instruction::MapSlotKeyPtr { .. }
+                | Instruction::MapSlotValuePtr { .. }
+                | Instruction::MapTakeSlotKey { .. }
+                | Instruction::MapTakeSlotValue { .. } => true,
             });
             removed += before - block.instructions.len();
         }

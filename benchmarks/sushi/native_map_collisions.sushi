@@ -1,0 +1,34 @@
+define structure CollisionKey
+    id is whole number
+end
+implement Equal for CollisionKey
+    define equals with other as borrowed Self giving truth
+        give back this.id is equal to other.id
+    end
+end
+implement Hashable for CollisionKey
+    define hash giving natural number
+        give back 0
+    end
+end
+define main giving nothing
+    remember values as map from CollisionKey to whole number = new_map()
+    repeat for each i from 1 to 3000
+        remember previous = values.insert(CollisionKey(id = i), i)
+    end
+    remember lookup_total = 0
+    repeat for each i from 1 to 3000
+        inspect values.get(CollisionKey(id = i))
+        case some(found)
+            set lookup_total to lookup_total plus found
+        case none
+            set lookup_total to lookup_total plus 0
+        end
+    end
+    remember total = 0
+    repeat for each key key and value value in values
+        set total to total plus key.id plus value
+    end
+    show total plus lookup_total
+    show(values.length())
+end

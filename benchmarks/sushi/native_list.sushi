@@ -1,0 +1,28 @@
+define main giving nothing
+    remember values as list of whole number = new_list(0)
+    repeat for each i from 1 to 50000
+        values.push(i)
+    end
+    repeat for each changing value in values
+        set value to value plus 1
+    end
+    remember total = 0
+    repeat for each value in values
+        set total to total plus value
+    end
+    remember indexed_total = 0
+    repeat for each i from 0 to 49999
+        set indexed_total to indexed_total plus values[(i multiplied by 7919) modulo 50000]
+    end
+    set total to total plus indexed_total
+    show total
+    repeat for each i from 1 to 1000
+        remember removed = values.pop()
+    end
+    show(values.length())
+    remember labels as list of text = new_list(0)
+    repeat for each i from 1 to 2000
+        labels.push(convert i to text)
+    end
+    show(labels.length())
+end

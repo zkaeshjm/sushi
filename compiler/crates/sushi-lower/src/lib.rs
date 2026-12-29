@@ -11,6 +11,7 @@ use sushi_ir::{
     BinaryOp, BlockId, EnumLayout, FunctionBuilder, Instruction, Module, Terminator, UnaryOp,
     ValueId,
 };
+use sushi_mono::MonoProgram;
 use sushi_syntax::ast::{
     self, BinaryOperator, Block, Expression, ExpressionKind, Literal, Pattern, PatternKind,
     PatternLiteral, Place, PlaceKind, RepeatClause, Statement, StatementKind, UnaryOperator,
@@ -22,6 +23,7 @@ pub fn lower_module(
     module: &ast::Module,
     interface: &ModuleInterface,
     typed: &TypedProgram,
+    mono: &MonoProgram,
 ) -> Result<Module, String> {
     let constants: BTreeMap<String, &Expression> = module
         .declarations
@@ -34,14 +36,28 @@ pub fn lower_module(
         })
         .collect();
     let mut functions = Vec::new();
+    let mut canonical_to_ast: BTreeMap<String, &ast::FunctionDeclaration> = BTreeMap::new();
     for declaration in &module.declarations {
         match &declaration.kind {
             ast::DeclarationKind::Function(function) => {
                 let Some(info) = interface.functions.get(&function.name.name) else {
                     continue;
                 };
-                let mut lowerer =
-                    Lowerer::new(interface, typed, &constants, &info.canonical, &info.result);
+                canonical_to_ast.insert(info.canonical.clone(), function);
+                if !info.generics.is_empty() {
+                    // Generic declarations are templates; concrete instances are
+                    // lowered from the worklist below.
+                    continue;
+                }
+                let mut lowerer = Lowerer::new(
+                    interface,
+                    typed,
+                    mono,
+                    &constants,
+                    &info.canonical,
+                    &info.result,
+                    Vec::new(),
+                );
                 let mut parameter_values = Vec::new();
                 for parameter in &info.parameters {
                     let storage_ty = lowerer.strip_views(&parameter.ty);
@@ -88,8 +104,15 @@ pub fn lower_module(
                         continue;
                     };
                     let symbol = impl_symbol(&info.contract, &info.target, &method.name.name);
-                    let mut lowerer =
-                        Lowerer::new(interface, typed, &constants, &symbol, &method_info.result);
+                    let mut lowerer = Lowerer::new(
+                        interface,
+                        typed,
+                        mono,
+                        &constants,
+                        &symbol,
+                        &method_info.result,
+                        Vec::new(),
+                    );
                     let this_ty = info.target.clone();
                     let this_value = lowerer.builder.parameter(this_ty.clone());
                     let this_slot = lowerer.declare_parameter("this", this_ty.clone(), this_value);
@@ -128,23 +151,222 @@ pub fn lower_module(
             _ => {}
         }
     }
-    for ty in collect_recursive_glue_types(interface) {
+    // Lower the concrete function instances discovered and validated by the
+    // dedicated monomorphization phase. Instances are in deterministic symbol
+    // order and no unresolved type parameter reaches SIR.
+    for instance in mono.instances() {
+        let Some(info) = interface
+            .functions
+            .values()
+            .find(|candidate| candidate.canonical == instance.canonical)
+            .cloned()
+        else {
+            return Err(format!(
+                "missing generic declaration for `{}`",
+                instance.canonical
+            ));
+        };
+        let substitutions = instance.substitutions.clone();
+        let result = info.result.substitute(&substitutions);
+        let Some(body) = canonical_to_ast.get(&instance.canonical).copied() else {
+            return Err(format!(
+                "no declaration for generic function `{}`",
+                instance.canonical
+            ));
+        };
         let mut lowerer = Lowerer::new(
             interface,
             typed,
+            mono,
+            &constants,
+            &instance.symbol,
+            &result,
+            substitutions,
+        );
+        let mut parameter_values = Vec::new();
+        for parameter in &info.parameters {
+            let ty = lowerer.subst_ty(&parameter.ty);
+            let storage_ty = lowerer.strip_views(&ty);
+            parameter_values.push((storage_ty.clone(), lowerer.builder.parameter(storage_ty)));
+        }
+        for (index, (ty, value)) in parameter_values.into_iter().enumerate() {
+            let parameter = &info.parameters[index];
+            let is_view = matches!(
+                lowerer.subst_ty(&parameter.ty),
+                Type::Borrowed(_) | Type::Changing(_)
+            );
+            let slot = lowerer.declare_parameter(&parameter.name, ty.clone(), value);
+            if !is_view {
+                lowerer.configure_drops(slot, &ty, true);
+            }
+        }
+        let falls = lowerer.lower_block(&body.body)?;
+        if falls {
+            lowerer.emit_drop_scope(0);
+            if result == Type::Nothing {
+                lowerer.builder.terminate(Terminator::Return(None));
+            } else {
+                lowerer.builder.terminate(Terminator::Trap {
+                    message: "generic instance reached end without returning".to_owned(),
+                });
+            }
+        }
+        functions.push(lowerer.builder.finish());
+    }
+    // Emit cleanup glue only for concrete recursive types reachable from the
+    // lowered module (plus non-generic recursive declarations). Generic
+    // templates themselves must not leak `Type::Parameter` into SIR.
+    let glue_types = collect_recursive_glue_types(interface, &functions);
+    for ty in glue_types {
+        let mut lowerer = Lowerer::new(
+            interface,
+            typed,
+            mono,
             &constants,
             &drop_glue_symbol(&ty),
             &Type::Nothing,
+            Vec::new(),
         );
         let param = lowerer.builder.parameter(ty.clone());
         emit_cleanup_glue_body(interface, &mut lowerer.builder, param, &ty)?;
         lowerer.builder.terminate(Terminator::Return(None));
         functions.push(lowerer.builder.finish());
     }
+    let (callback_types, map_key_types) = collect_collection_callback_types(interface, &functions);
+    for ty in callback_types {
+        let callback = collection_drop_callback_symbol(&ty);
+        let mut lowerer = Lowerer::new(
+            interface,
+            typed,
+            mono,
+            &constants,
+            &callback,
+            &Type::Nothing,
+            Vec::new(),
+        );
+        let pointer_ty = Type::RawPointer(Box::new(ty.clone()));
+        let pointer = lowerer.builder.parameter(pointer_ty);
+        if ty != Type::Nothing {
+            let value = lowerer.fresh();
+            lowerer.builder.emit(Instruction::Load {
+                dest: value,
+                pointer,
+            });
+            lowerer.emit_cleanup_complete(value, &ty)?;
+        }
+        lowerer.builder.terminate(Terminator::Return(None));
+        functions.push(lowerer.builder.finish());
+    }
+    for ty in map_key_types {
+        let mut lowerer = Lowerer::new(
+            interface,
+            typed,
+            mono,
+            &constants,
+            &map_hash_callback_symbol(&ty),
+            &Type::NaturalNumber,
+            Vec::new(),
+        );
+        let pointer = lowerer
+            .builder
+            .parameter(Type::RawPointer(Box::new(ty.clone())));
+        let value = lowerer.fresh();
+        lowerer.builder.emit(Instruction::Load {
+            dest: value,
+            pointer,
+        });
+        let hash = if let Some(runtime_hash) = primitive_hash_symbol(&ty) {
+            let dest = lowerer.fresh();
+            lowerer.builder.emit(Instruction::Call {
+                dest: Some(dest),
+                callee: runtime_hash.to_owned(),
+                arguments: vec![value],
+                result: Type::NaturalNumber,
+            });
+            dest
+        } else {
+            let implementation = interface
+                .implementations
+                .iter()
+                .find(|implementation| {
+                    implementation.contract == "Hashable" && implementation.target == ty
+                })
+                .ok_or_else(|| {
+                    format!("map key type `{ty}` has no native Hashable implementation")
+                })?;
+            let dest = lowerer.fresh();
+            lowerer.builder.emit(Instruction::Call {
+                dest: Some(dest),
+                callee: impl_symbol(&implementation.contract, &implementation.target, "hash"),
+                arguments: vec![value],
+                result: Type::NaturalNumber,
+            });
+            dest
+        };
+        lowerer.builder.terminate(Terminator::Return(Some(hash)));
+        functions.push(lowerer.builder.finish());
+
+        let mut lowerer = Lowerer::new(
+            interface,
+            typed,
+            mono,
+            &constants,
+            &map_eq_callback_symbol(&ty),
+            &Type::Byte,
+            Vec::new(),
+        );
+        let left_pointer = lowerer
+            .builder
+            .parameter(Type::RawPointer(Box::new(ty.clone())));
+        let right_pointer = lowerer
+            .builder
+            .parameter(Type::RawPointer(Box::new(ty.clone())));
+        let left = lowerer.fresh();
+        let right = lowerer.fresh();
+        lowerer.builder.emit(Instruction::Load {
+            dest: left,
+            pointer: left_pointer,
+        });
+        lowerer.builder.emit(Instruction::Load {
+            dest: right,
+            pointer: right_pointer,
+        });
+        let equal = if ty == Type::Text
+            || ty.is_integer()
+            || matches!(ty, Type::Truth | Type::Handle(_))
+        {
+            lowerer.builder.binary(BinaryOp::Equal, left, right)
+        } else {
+            let implementation = interface
+                .implementations
+                .iter()
+                .find(|implementation| {
+                    implementation.contract == "Equal" && implementation.target == ty
+                })
+                .ok_or_else(|| format!("map key type `{ty}` has no native Equal implementation"))?;
+            let dest = lowerer.fresh();
+            lowerer.builder.emit(Instruction::Call {
+                dest: Some(dest),
+                callee: impl_symbol(&implementation.contract, &implementation.target, "equals"),
+                arguments: vec![left, right],
+                result: Type::Truth,
+            });
+            dest
+        };
+        let byte = lowerer.fresh();
+        lowerer.builder.emit(Instruction::Convert {
+            dest: byte,
+            value: equal,
+            target: Type::Byte,
+        });
+        lowerer.builder.terminate(Terminator::Return(Some(byte)));
+        functions.push(lowerer.builder.finish());
+    }
     Ok(Module {
         functions,
         structs: lower_structs(interface),
         enums: lower_enums(interface),
+        struct_generics: lower_struct_generics(interface),
     })
 }
 
@@ -160,32 +382,210 @@ fn drop_glue_symbol(ty: &Type) -> String {
     symbol
 }
 
-fn collect_recursive_glue_types(interface: &ModuleInterface) -> Vec<Type> {
+fn collection_drop_callback_symbol(ty: &Type) -> String {
+    let encoded: String = format!("{ty:?}")
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("__sushi_collection_drop_{encoded}")
+}
+
+fn map_hash_callback_symbol(ty: &Type) -> String {
+    collection_callback_symbol("hash", ty)
+}
+
+fn map_eq_callback_symbol(ty: &Type) -> String {
+    collection_callback_symbol("eq", ty)
+}
+
+fn collection_callback_symbol(kind: &str, ty: &Type) -> String {
+    let encoded: String = format!("{ty:?}")
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("__sushi_collection_{kind}_{encoded}")
+}
+
+fn primitive_hash_symbol(ty: &Type) -> Option<&'static str> {
+    match ty {
+        Type::WholeNumber => Some("sushi_hash_whole"),
+        Type::NaturalNumber | Type::Handle(_) => Some("sushi_hash_natural"),
+        Type::SmallWholeNumber => Some("sushi_hash_small"),
+        Type::Byte => Some("sushi_hash_byte"),
+        Type::Truth => Some("sushi_hash_truth"),
+        Type::Text => Some("sushi_hash_text"),
+        _ => None,
+    }
+}
+
+fn collect_collection_callback_types(
+    interface: &ModuleInterface,
+    functions: &[sushi_ir::Function],
+) -> (Vec<Type>, Vec<Type>) {
+    let mut pending = Vec::new();
+    for function in functions {
+        pending.extend(function.parameters.iter().map(|(_, ty)| ty.clone()));
+        pending.push(function.result.clone());
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                match instruction {
+                    Instruction::ConstInt { ty, .. } | Instruction::Alloca { ty, .. } => {
+                        pending.push(ty.clone());
+                    }
+                    Instruction::Call { result, .. } => pending.push(result.clone()),
+                    Instruction::Convert { target, .. } => pending.push(target.clone()),
+                    Instruction::FieldPtr { field_ty, .. }
+                    | Instruction::VariantField { field_ty, .. } => pending.push(field_ty.clone()),
+                    Instruction::MakeVariant { ty, .. } | Instruction::AllocBox { ty, .. } => {
+                        pending.push(ty.clone());
+                    }
+                    Instruction::ListNew { element, .. }
+                    | Instruction::ListWithCapacity { element, .. }
+                    | Instruction::ListLen { element, .. }
+                    | Instruction::ListCapacity { element, .. }
+                    | Instruction::ListGetPtr { element, .. }
+                    | Instruction::ListGetOption { element, .. }
+                    | Instruction::ListPush { element, .. }
+                    | Instruction::ListPop { element, .. }
+                    | Instruction::ListPopFront { element, .. }
+                    | Instruction::ListInsertAt { element, .. }
+                    | Instruction::ListRemoveAt { element, .. }
+                    | Instruction::ListClear { element, .. }
+                    | Instruction::ListDestroy { element, .. }
+                    | Instruction::ListClone { element, .. } => pending.push(element.clone()),
+                    Instruction::MapNew { key, value, .. }
+                    | Instruction::MapLen { key, value, .. }
+                    | Instruction::MapContains { key, value, .. }
+                    | Instruction::MapGetOption { key, value, .. }
+                    | Instruction::MapInsert { key, value, .. }
+                    | Instruction::MapRemove { key, value, .. }
+                    | Instruction::MapClear { key, value, .. }
+                    | Instruction::MapDestroy { key, value, .. }
+                    | Instruction::MapClone { key, value, .. }
+                    | Instruction::MapCapacity { key, value, .. }
+                    | Instruction::MapSlotState { key, value, .. }
+                    | Instruction::MapSlotKeyPtr { key, value, .. }
+                    | Instruction::MapSlotValuePtr { key, value, .. }
+                    | Instruction::MapTakeSlotKey { key, value, .. }
+                    | Instruction::MapTakeSlotValue { key, value, .. } => {
+                        pending.push(key.clone());
+                        pending.push(value.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut seen = Vec::new();
+    let mut callbacks = Vec::new();
+    let mut map_keys = Vec::new();
+    while let Some(ty) = pending.pop() {
+        if seen.contains(&ty) {
+            continue;
+        }
+        seen.push(ty.clone());
+        match &ty {
+            Type::List(element) => {
+                if !callbacks.contains(element.as_ref()) {
+                    callbacks.push((**element).clone());
+                }
+                pending.push((**element).clone());
+            }
+            Type::Map(key, value) => {
+                if !callbacks.contains(key.as_ref()) {
+                    callbacks.push((**key).clone());
+                }
+                if !callbacks.contains(value.as_ref()) {
+                    callbacks.push((**value).clone());
+                }
+                if !map_keys.contains(key.as_ref()) {
+                    map_keys.push((**key).clone());
+                }
+                pending.push((**key).clone());
+                pending.push((**value).clone());
+            }
+            Type::Boxed(inner)
+            | Type::Shared(inner)
+            | Type::Option(inner)
+            | Type::Array(inner, _)
+            | Type::Borrowed(inner)
+            | Type::Changing(inner) => pending.push((**inner).clone()),
+            Type::Result(ok, error) => {
+                pending.push((**ok).clone());
+                pending.push((**error).clone());
+            }
+            _ => {}
+        }
+        if let Some(fields) = structure_fields_cleanup(interface, &ty) {
+            pending.extend(fields.into_iter().map(|(_, field)| field));
+        }
+        if let Some(variants) = algebraic_variants_cleanup(interface, &ty) {
+            pending.extend(variants.into_iter().flatten());
+        }
+    }
+    callbacks.sort_by_key(|ty| format!("{ty:?}"));
+    map_keys.sort_by_key(|ty| format!("{ty:?}"));
+    (callbacks, map_keys)
+}
+
+fn collect_recursive_glue_types(
+    interface: &ModuleInterface,
+    functions: &[sushi_ir::Function],
+) -> Vec<Type> {
     let mut pending: Vec<Type> = Vec::new();
     for structure in interface.structures.values() {
-        pending.push(Type::Named {
-            name: structure.canonical.clone(),
-            arguments: structure
-                .generics
-                .iter()
-                .map(|generic| Type::Parameter(generic.name.clone()))
-                .collect(),
-        });
+        if structure.generics.is_empty() {
+            pending.push(Type::Named {
+                name: structure.canonical.clone(),
+                arguments: Vec::new(),
+            });
+        }
     }
     for choice in interface.choices.values() {
-        pending.push(Type::Named {
-            name: choice.canonical.clone(),
-            arguments: choice
-                .generics
-                .iter()
-                .map(|generic| Type::Parameter(generic.name.clone()))
-                .collect(),
-        });
+        if choice.generics.is_empty() {
+            pending.push(Type::Named {
+                name: choice.canonical.clone(),
+                arguments: Vec::new(),
+            });
+        }
+    }
+    for function in functions {
+        for (_, ty) in &function.parameters {
+            pending.push(ty.clone());
+        }
+        pending.push(function.result.clone());
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                match instruction {
+                    Instruction::ConstInt { ty, .. } | Instruction::Alloca { ty, .. } => {
+                        pending.push(ty.clone());
+                    }
+                    Instruction::Call { result, .. } => pending.push(result.clone()),
+                    Instruction::Convert { target, .. } => pending.push(target.clone()),
+                    Instruction::FieldPtr { field_ty, .. }
+                    | Instruction::VariantField { field_ty, .. } => {
+                        pending.push(field_ty.clone());
+                    }
+                    Instruction::MakeVariant { ty, .. } | Instruction::AllocBox { ty, .. } => {
+                        pending.push(ty.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     let mut glues: Vec<Type> = Vec::new();
     while let Some(ty) = pending.pop() {
         let base = strip_views_cleanup(&ty);
+        if base.contains_unresolved() {
+            continue;
+        }
         if !is_recursive_cleanup_cleanup(interface, &base, &mut Vec::new()) {
+            for sub in cleanup_subfields_cleanup(interface, &base) {
+                if !cleaned_seen(&glues, &sub) {
+                    pending.push(sub);
+                }
+            }
             continue;
         }
         if glues.contains(&base) {
@@ -196,7 +596,12 @@ fn collect_recursive_glue_types(interface: &ModuleInterface) -> Vec<Type> {
             pending.push(sub);
         }
     }
+    glues.sort_by_key(|ty| format!("{ty:?}"));
     glues
+}
+
+fn cleaned_seen(glues: &[Type], ty: &Type) -> bool {
+    glues.contains(ty)
 }
 
 fn lower_enums(interface: &ModuleInterface) -> BTreeMap<String, EnumLayout> {
@@ -218,6 +623,23 @@ fn lower_enums(interface: &ModuleInterface) -> BTreeMap<String, EnumLayout> {
                         .map(|case| case.fields.iter().map(|field| field.ty.clone()).collect())
                         .collect(),
                 },
+            )
+        })
+        .collect()
+}
+
+fn lower_struct_generics(interface: &ModuleInterface) -> BTreeMap<String, Vec<String>> {
+    interface
+        .structures
+        .values()
+        .map(|structure| {
+            (
+                structure.canonical.clone(),
+                structure
+                    .generics
+                    .iter()
+                    .map(|generic| generic.name.clone())
+                    .collect(),
             )
         })
         .collect()
@@ -266,6 +688,7 @@ struct LocalDropInfo {
 struct Lowerer<'a> {
     interface: &'a ModuleInterface,
     typed: &'a TypedProgram,
+    mono: &'a MonoProgram,
     constants: &'a BTreeMap<String, &'a Expression>,
     builder: FunctionBuilder,
     scopes: Vec<LowerScope>,
@@ -273,6 +696,8 @@ struct Lowerer<'a> {
     lowering_constant: Vec<String>,
     drop_info: BTreeMap<ValueId, LocalDropInfo>,
     dead_places: BTreeMap<ValueId, BTreeSet<Vec<String>>>,
+    /// Concrete type substitutions for a monomorphized generic instance.
+    substitutions: Vec<(String, Type)>,
 }
 
 fn strip_views_cleanup(ty: &Type) -> Type {
@@ -357,7 +782,7 @@ fn type_needs_cleanup_cleanup(interface: &ModuleInterface, ty: &Type, depth: u32
         return false;
     }
     let base = strip_views_cleanup(ty);
-    if matches!(base, Type::Boxed(_)) {
+    if matches!(base, Type::Boxed(_) | Type::List(_) | Type::Map(_, _)) {
         return true;
     }
     if find_cleanup_impl(interface, &base).is_some() {
@@ -415,6 +840,12 @@ fn cleanup_subfields_cleanup(interface: &ModuleInterface, ty: &Type) -> Vec<Type
     if let Type::Boxed(inner) = &base {
         return vec![(**inner).clone()];
     }
+    if let Type::List(inner) = &base {
+        return vec![(**inner).clone()];
+    }
+    if let Type::Map(key, value) = &base {
+        return vec![(**key).clone(), (**value).clone()];
+    }
     if let Some(fields) = structure_fields_cleanup(interface, &base) {
         return fields.iter().map(|(_, ty)| ty.clone()).collect();
     }
@@ -458,6 +889,28 @@ fn emit_cleanup_glue_body(
         });
         emit_cleanup_glue_value(interface, builder, inner_value, inner)?;
         builder.emit(Instruction::FreeBox { value });
+        return Ok(());
+    }
+    if let Type::List(element) = &base {
+        let dest = builder.fresh_value();
+        builder.emit(Instruction::ListDestroy {
+            dest,
+            list: value,
+            element: (**element).clone(),
+            drop_callback: collection_drop_callback_symbol(element),
+        });
+        return Ok(());
+    }
+    if let Type::Map(key, value_ty) = &base {
+        let dest = builder.fresh_value();
+        builder.emit(Instruction::MapDestroy {
+            dest,
+            map: value,
+            key: (**key).clone(),
+            value: (**value_ty).clone(),
+            key_drop_callback: collection_drop_callback_symbol(key),
+            value_drop_callback: collection_drop_callback_symbol(value_ty),
+        });
         return Ok(());
     }
     if let Some(implementation) = find_cleanup_impl(interface, &base) {
@@ -555,13 +1008,16 @@ impl<'a> Lowerer<'a> {
     fn new(
         interface: &'a ModuleInterface,
         typed: &'a TypedProgram,
+        mono: &'a MonoProgram,
         constants: &'a BTreeMap<String, &'a Expression>,
         name: &str,
         result: &Type,
+        substitutions: Vec<(String, Type)>,
     ) -> Self {
         Self {
             interface,
             typed,
+            mono,
             constants,
             builder: FunctionBuilder::new(name.to_owned(), result.clone()),
             scopes: vec![LowerScope::default()],
@@ -569,6 +1025,7 @@ impl<'a> Lowerer<'a> {
             lowering_constant: Vec::new(),
             drop_info: BTreeMap::new(),
             dead_places: BTreeMap::new(),
+            substitutions,
         }
     }
 
@@ -597,13 +1054,29 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn subst_ty(&self, ty: &Type) -> Type {
+        ty.substitute(&self.substitutions)
+    }
+
+    fn binding_type(&self, id: &sushi_syntax::ast::NodeId) -> Option<Type> {
+        self.typed
+            .binding_types
+            .get(id)
+            .cloned()
+            .map(|ty| self.subst_ty(&ty))
+    }
+
     fn expr_type(&self, expression: &Expression) -> Result<Type, String> {
-        self.typed.type_of(expression.id).cloned().ok_or_else(|| {
-            format!(
-                "missing inferred type for expression at {:?}",
-                expression.span
-            )
-        })
+        self.typed
+            .type_of(expression.id)
+            .cloned()
+            .map(|ty| self.subst_ty(&ty))
+            .ok_or_else(|| {
+                format!(
+                    "missing inferred type for expression at {:?}",
+                    expression.span
+                )
+            })
     }
 
     fn local(&self, name: &str) -> Option<(ValueId, Type)> {
@@ -671,6 +1144,129 @@ impl<'a> Lowerer<'a> {
             }
         }
         None
+    }
+
+    /// Lowers a compiler-known contract method on a concrete built-in type.
+    /// Returns `Ok(None)` when the method is not a built-in contract operation.
+    fn lower_builtin_contract_method(
+        &mut self,
+        method: &str,
+        base: &Type,
+        receiver_expr: &Expression,
+        arguments: &[ast::Argument],
+        tokens: &mut Vec<ValueId>,
+    ) -> Result<Option<ValueId>, String> {
+        let numeric = matches!(
+            base,
+            Type::WholeNumber
+                | Type::NaturalNumber
+                | Type::SmallWholeNumber
+                | Type::Byte
+                | Type::Decimal
+        );
+        match method {
+            "to_text" => {
+                let value = self.lower_view_value(receiver_expr, false, tokens)?;
+                match base {
+                    Type::WholeNumber
+                    | Type::NaturalNumber
+                    | Type::SmallWholeNumber
+                    | Type::Byte
+                    | Type::Decimal
+                    | Type::Truth => {
+                        let dest = self.fresh();
+                        self.builder.emit(Instruction::Convert {
+                            dest,
+                            value,
+                            target: Type::Text,
+                        });
+                        Ok(Some(dest))
+                    }
+                    Type::Text => {
+                        let dest = self.fresh();
+                        self.builder.emit(Instruction::Copy {
+                            dest,
+                            source: value,
+                        });
+                        Ok(Some(dest))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            "clone" => {
+                if !arguments.is_empty() {
+                    return Ok(None);
+                }
+                let cloneable = *base == Type::Text
+                    || self.is_copy(base)
+                    || matches!(base, Type::Named { name, .. } if name == "Problem");
+                if !cloneable {
+                    return Ok(None);
+                }
+                let value = self.lower_view_value(receiver_expr, false, tokens)?;
+                let dest = self.fresh();
+                self.builder.emit(Instruction::Copy {
+                    dest,
+                    source: value,
+                });
+                Ok(Some(dest))
+            }
+            "equals" | "add" | "subtract" | "multiply" | "divide" | "remainder" => {
+                let Some(argument) = arguments.first() else {
+                    return Ok(None);
+                };
+                if arguments.len() != 1 {
+                    return Ok(None);
+                }
+                let supported = match method {
+                    "equals" => {
+                        numeric
+                            || matches!(
+                                base,
+                                Type::Truth | Type::Text | Type::Nothing | Type::Handle(_)
+                            )
+                    }
+                    _ => numeric,
+                };
+                if !supported {
+                    return Ok(None);
+                }
+                let left = self.lower_view_value(receiver_expr, false, tokens)?;
+                let right = self.lower_view_value(&argument.value, false, tokens)?;
+                let op = match method {
+                    "equals" => BinaryOp::Equal,
+                    "add" => BinaryOp::Add,
+                    "subtract" => BinaryOp::Subtract,
+                    "multiply" => BinaryOp::Multiply,
+                    "divide" => BinaryOp::Divide,
+                    "remainder" => BinaryOp::Remainder,
+                    _ => unreachable!("handled methods"),
+                };
+                Ok(Some(self.builder.binary(op, left, right)))
+            }
+            "negate" | "invert" => {
+                if !arguments.is_empty() || !numeric && method == "negate" {
+                    return Ok(None);
+                }
+                if method == "invert" && !base.is_integer() {
+                    return Ok(None);
+                }
+                let value = self.lower_view_value(receiver_expr, false, tokens)?;
+                let dest = self.fresh();
+                let op = if method == "negate" {
+                    UnaryOp::Negate
+                } else {
+                    UnaryOp::BitwiseNot
+                };
+                self.builder.emit(Instruction::Unary {
+                    dest,
+                    op,
+                    operand: value,
+                });
+                Ok(Some(dest))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn is_copy(&self, ty: &Type) -> bool {
@@ -808,7 +1404,9 @@ impl<'a> Lowerer<'a> {
             .enumerate()
             .find(|(_, case)| case.name == field.name)?;
         let arguments = match self.typed.type_of(expression.id) {
-            Some(Type::Named { arguments, .. }) => arguments.clone(),
+            Some(Type::Named { arguments, .. }) => {
+                arguments.iter().map(|ty| self.subst_ty(ty)).collect()
+            }
             _ => Vec::new(),
         };
         let substitutions: Vec<(String, Type)> = choice
@@ -830,7 +1428,7 @@ impl<'a> Lowerer<'a> {
             return false;
         }
         let base = self.strip_views(ty);
-        if matches!(base, Type::Boxed(_)) {
+        if matches!(base, Type::Boxed(_) | Type::List(_) | Type::Map(_, _)) {
             return true;
         }
         if self.find_impl("Cleanup", &base).is_some() {
@@ -858,7 +1456,7 @@ impl<'a> Lowerer<'a> {
         out: &mut Vec<(Vec<String>, Type)>,
     ) {
         let base = self.strip_views(ty);
-        if matches!(base, Type::Boxed(_)) {
+        if matches!(base, Type::Boxed(_) | Type::List(_) | Type::Map(_, _)) {
             out.push((path.clone(), base));
             return;
         }
@@ -1393,18 +1991,13 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             PatternKind::Identifier(identifier) => {
-                let binding_ty = self
-                    .typed
-                    .binding_types
-                    .get(&identifier.id)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if moving || self.is_copy(&base) {
-                            base.clone()
-                        } else {
-                            Type::Borrowed(Box::new(base.clone()))
-                        }
-                    });
+                let binding_ty = self.binding_type(&identifier.id).unwrap_or_else(|| {
+                    if moving || self.is_copy(&base) {
+                        base.clone()
+                    } else {
+                        Type::Borrowed(Box::new(base.clone()))
+                    }
+                });
                 let owned = !matches!(binding_ty, Type::Borrowed(_) | Type::Changing(_));
                 let storage_ty = self.strip_views(&binding_ty);
                 bindings.push((identifier.name.clone(), value, storage_ty, owned));
@@ -1417,14 +2010,9 @@ impl<'a> Lowerer<'a> {
         match &statement.kind {
             StatementKind::Remember(remember) => {
                 let value = self.lower_owned_value(&remember.value)?;
-                let ty = self
-                    .typed
-                    .binding_types
-                    .get(&remember.name.id)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        self.expr_type(&remember.value).unwrap_or(Type::WholeNumber)
-                    });
+                let ty = self.binding_type(&remember.name.id).unwrap_or_else(|| {
+                    self.expr_type(&remember.value).unwrap_or(Type::WholeNumber)
+                });
                 let slot = self.fresh();
                 self.builder.emit(Instruction::Alloca {
                     dest: slot,
@@ -1442,6 +2030,18 @@ impl<'a> Lowerer<'a> {
             }
             StatementKind::Set(set) => {
                 let value = self.lower_owned_value(&set.value)?;
+                if matches!(&set.target.kind, PlaceKind::Index { .. }) {
+                    let (pointer, element, _, _) = self.lower_place_with_info(&set.target)?;
+                    let previous = self.fresh();
+                    self.builder.emit(Instruction::Load {
+                        dest: previous,
+                        pointer,
+                    });
+                    self.emit_cleanup_complete(previous, &element)?;
+                    self.builder
+                        .emit(Instruction::Reinitialize { pointer, value });
+                    return Ok(true);
+                }
                 if let PlaceKind::Identifier(identifier) = &set.target.kind {
                     if let Some((slot, ty)) = self.local(&identifier.name) {
                         self.emit_drop_slot(slot, &ty);
@@ -1474,6 +2074,7 @@ impl<'a> Lowerer<'a> {
                     .typed
                     .type_of(expression.id)
                     .cloned()
+                    .map(|ty| self.subst_ty(&ty))
                     .ok_or_else(|| "missing show expression type".to_owned())?;
                 let base = self.strip_views(&ty);
                 if let Some(implementation) = self.find_impl("Displayable", &base) {
@@ -1671,10 +2272,275 @@ impl<'a> Lowerer<'a> {
                     self.builder.select_block(exit_block);
                     Ok(true)
                 }
-                RepeatClause::ForEach { .. } => Err(
-                    "`repeat for each` over collections is not supported by the native subset yet"
-                        .to_owned(),
-                ),
+                RepeatClause::ForEach {
+                    changing,
+                    variable,
+                    moving,
+                    collection,
+                } => {
+                    let collection_ty = self.strip_views(&self.expr_type(collection)?);
+                    let Type::List(element) = collection_ty else {
+                        return Err("native for-each currently requires a list".to_owned());
+                    };
+                    let element = *element;
+                    if *moving {
+                        let list = self.lower_owned_value(collection)?;
+                        return self.lower_moving_list_iteration(
+                            list,
+                            element,
+                            variable,
+                            &repeat.body,
+                        );
+                    }
+                    let list = self.lower_expression(collection)?;
+                    let index_slot = self.fresh();
+                    self.builder.emit(Instruction::Alloca {
+                        dest: index_slot,
+                        ty: Type::WholeNumber,
+                    });
+                    let zero = self.builder.const_int(0, Type::WholeNumber);
+                    self.builder.emit(Instruction::Reinitialize {
+                        pointer: index_slot,
+                        value: zero,
+                    });
+                    let condition_block = self.builder.create_block("list_each_condition");
+                    let body_block = self.builder.create_block("list_each_body");
+                    let increment_block = self.builder.create_block("list_each_increment");
+                    let exit_block = self.builder.create_block("list_each_exit");
+                    self.builder.terminate(Terminator::Jump(condition_block));
+                    self.builder.select_block(condition_block);
+                    let index = self.fresh();
+                    self.builder.emit(Instruction::Load {
+                        dest: index,
+                        pointer: index_slot,
+                    });
+                    let length = self.fresh();
+                    self.builder.emit(Instruction::ListLen {
+                        dest: length,
+                        list,
+                        element: element.clone(),
+                    });
+                    let signed_length = self.fresh();
+                    self.builder.emit(Instruction::Convert {
+                        dest: signed_length,
+                        value: length,
+                        target: Type::WholeNumber,
+                    });
+                    let in_bounds = self
+                        .builder
+                        .binary(BinaryOp::LessThan, index, signed_length);
+                    self.builder.terminate(Terminator::Branch {
+                        condition: in_bounds,
+                        then_block: body_block,
+                        else_block: exit_block,
+                    });
+                    self.builder.select_block(body_block);
+                    let element_pointer = self.fresh();
+                    self.builder.emit(Instruction::ListGetPtr {
+                        dest: element_pointer,
+                        list,
+                        index,
+                        element: element.clone(),
+                    });
+                    let loop_depth_scope = self.scopes.len();
+                    let saved_dead = self.dead_places.clone();
+                    self.scopes.push(LowerScope::default());
+                    let binding_ty = self
+                        .typed
+                        .binding_types
+                        .get(&variable.id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if *changing {
+                                Type::Changing(Box::new(element.clone()))
+                            } else if self.is_copy(&element) {
+                                element.clone()
+                            } else {
+                                Type::Borrowed(Box::new(element.clone()))
+                            }
+                        });
+                    self.declare(&variable.name, element_pointer, binding_ty);
+                    self.loops
+                        .push((exit_block, increment_block, loop_depth_scope));
+                    let body_falls = self.lower_block(&repeat.body)?;
+                    self.loops.pop();
+                    self.dead_places = saved_dead;
+                    self.scopes.pop();
+                    if body_falls {
+                        self.builder.terminate(Terminator::Jump(increment_block));
+                    }
+                    self.builder.select_block(increment_block);
+                    let current = self.fresh();
+                    self.builder.emit(Instruction::Load {
+                        dest: current,
+                        pointer: index_slot,
+                    });
+                    let one = self.builder.const_int(1, Type::WholeNumber);
+                    let next = self.builder.binary(BinaryOp::Add, current, one);
+                    self.builder.emit(Instruction::Store {
+                        pointer: index_slot,
+                        value: next,
+                    });
+                    self.builder.terminate(Terminator::Jump(condition_block));
+                    self.builder.select_block(exit_block);
+                    Ok(true)
+                }
+                RepeatClause::ForEachMap {
+                    key,
+                    changing_value,
+                    value,
+                    moving,
+                    collection,
+                } => {
+                    let collection_ty = self.strip_views(&self.expr_type(collection)?);
+                    let Type::Map(key_element, value_element) = collection_ty else {
+                        return Err("native map iteration requires a map".to_owned());
+                    };
+                    let (key_element, value_element) = (*key_element, *value_element);
+                    if *moving {
+                        let map = self.lower_owned_value(collection)?;
+                        return self.lower_moving_map_iteration(
+                            map,
+                            key_element,
+                            value_element,
+                            key,
+                            value,
+                            &repeat.body,
+                        );
+                    }
+                    let map = self.lower_expression(collection)?;
+                    let index_slot = self.fresh();
+                    self.builder.emit(Instruction::Alloca {
+                        dest: index_slot,
+                        ty: Type::WholeNumber,
+                    });
+                    let zero = self.builder.const_int(0, Type::WholeNumber);
+                    self.builder.emit(Instruction::Reinitialize {
+                        pointer: index_slot,
+                        value: zero,
+                    });
+                    let condition_block = self.builder.create_block("map_each_condition");
+                    let body_block = self.builder.create_block("map_each_body");
+                    let increment_block = self.builder.create_block("map_each_increment");
+                    let exit_block = self.builder.create_block("map_each_exit");
+                    self.builder.terminate(Terminator::Jump(condition_block));
+                    self.builder.select_block(condition_block);
+                    let index = self.fresh();
+                    self.builder.emit(Instruction::Load {
+                        dest: index,
+                        pointer: index_slot,
+                    });
+                    let capacity = self.fresh();
+                    self.builder.emit(Instruction::MapCapacity {
+                        dest: capacity,
+                        map,
+                        key: key_element.clone(),
+                        value: value_element.clone(),
+                    });
+                    let signed_capacity = self.fresh();
+                    self.builder.emit(Instruction::Convert {
+                        dest: signed_capacity,
+                        value: capacity,
+                        target: Type::WholeNumber,
+                    });
+                    let in_bounds = self
+                        .builder
+                        .binary(BinaryOp::LessThan, index, signed_capacity);
+                    self.builder.terminate(Terminator::Branch {
+                        condition: in_bounds,
+                        then_block: body_block,
+                        else_block: exit_block,
+                    });
+                    self.builder.select_block(body_block);
+                    let state = self.fresh();
+                    self.builder.emit(Instruction::MapSlotState {
+                        dest: state,
+                        map,
+                        index,
+                        key: key_element.clone(),
+                        value: value_element.clone(),
+                    });
+                    let occupied = self.builder.const_int(1, Type::Byte);
+                    let is_occupied = self.builder.binary(BinaryOp::Equal, state, occupied);
+                    let entry_block = self.builder.create_block("map_each_entry");
+                    self.builder.terminate(Terminator::Branch {
+                        condition: is_occupied,
+                        then_block: entry_block,
+                        else_block: increment_block,
+                    });
+                    self.builder.select_block(entry_block);
+                    let key_pointer = self.fresh();
+                    self.builder.emit(Instruction::MapSlotKeyPtr {
+                        dest: key_pointer,
+                        map,
+                        index,
+                        key: key_element.clone(),
+                        value: value_element.clone(),
+                    });
+                    let value_pointer = self.fresh();
+                    self.builder.emit(Instruction::MapSlotValuePtr {
+                        dest: value_pointer,
+                        map,
+                        index,
+                        key: key_element.clone(),
+                        value: value_element.clone(),
+                    });
+                    let loop_depth_scope = self.scopes.len();
+                    let saved_dead = self.dead_places.clone();
+                    self.scopes.push(LowerScope::default());
+                    let key_binding_ty = self
+                        .typed
+                        .binding_types
+                        .get(&key.id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if self.is_copy(&key_element) {
+                                key_element.clone()
+                            } else {
+                                Type::Borrowed(Box::new(key_element.clone()))
+                            }
+                        });
+                    let value_binding_ty = self
+                        .typed
+                        .binding_types
+                        .get(&value.id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if *changing_value {
+                                Type::Changing(Box::new(value_element.clone()))
+                            } else if self.is_copy(&value_element) {
+                                value_element.clone()
+                            } else {
+                                Type::Borrowed(Box::new(value_element.clone()))
+                            }
+                        });
+                    self.declare(&key.name, key_pointer, key_binding_ty);
+                    self.declare(&value.name, value_pointer, value_binding_ty);
+                    self.loops
+                        .push((exit_block, increment_block, loop_depth_scope));
+                    let body_falls = self.lower_block(&repeat.body)?;
+                    self.loops.pop();
+                    self.dead_places = saved_dead;
+                    self.scopes.pop();
+                    if body_falls {
+                        self.builder.terminate(Terminator::Jump(increment_block));
+                    }
+                    self.builder.select_block(increment_block);
+                    let current = self.fresh();
+                    self.builder.emit(Instruction::Load {
+                        dest: current,
+                        pointer: index_slot,
+                    });
+                    let one = self.builder.const_int(1, Type::WholeNumber);
+                    let next = self.builder.binary(BinaryOp::Add, current, one);
+                    self.builder.emit(Instruction::Store {
+                        pointer: index_slot,
+                        value: next,
+                    });
+                    self.builder.terminate(Terminator::Jump(condition_block));
+                    self.builder.select_block(exit_block);
+                    Ok(true)
+                }
             },
             StatementKind::Inspect(inspect) => {
                 let scrutinee_raw = self.expr_type(&inspect.value)?;
@@ -1837,10 +2703,7 @@ impl<'a> Lowerer<'a> {
                 let result_value = self.lower_owned_value(&attempt.value)?;
                 let success_binding = attempt.binding.as_ref().map(|binding| {
                     let ty = self
-                        .typed
-                        .binding_types
-                        .get(&binding.id)
-                        .cloned()
+                        .binding_type(&binding.id)
                         .unwrap_or_else(|| success_ty.clone());
                     let storage_ty = self.strip_views(&ty);
                     if storage_ty == Type::Nothing {
@@ -1905,10 +2768,7 @@ impl<'a> Lowerer<'a> {
                 };
                 self.scopes.push(LowerScope::default());
                 let handler_ty = self
-                    .typed
-                    .binding_types
-                    .get(&attempt.handler.id)
-                    .cloned()
+                    .binding_type(&attempt.handler.id)
                     .unwrap_or_else(|| failure_ty.clone());
                 let handler_storage = self.strip_views(&handler_ty);
                 let handler_slot = if handler_storage == Type::Nothing {
@@ -1969,6 +2829,248 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn lower_moving_list_iteration(
+        &mut self,
+        list: ValueId,
+        element: Type,
+        variable: &ast::Identifier,
+        body: &Block,
+    ) -> Result<bool, String> {
+        let outer_depth = self.scopes.len();
+        self.scopes.push(LowerScope::default());
+        let list_slot = self.fresh();
+        let list_ty = Type::List(Box::new(element.clone()));
+        self.builder.emit(Instruction::Alloca {
+            dest: list_slot,
+            ty: list_ty.clone(),
+        });
+        self.builder.emit(Instruction::Reinitialize {
+            pointer: list_slot,
+            value: list,
+        });
+        self.configure_drops(list_slot, &list_ty, true);
+        self.declare(
+            &format!("__moving_list_{}", list_slot.0),
+            list_slot,
+            list_ty,
+        );
+
+        let condition_block = self.builder.create_block("list_move_condition");
+        let body_block = self.builder.create_block("list_move_body");
+        let exit_block = self.builder.create_block("list_move_exit");
+        self.builder.terminate(Terminator::Jump(condition_block));
+        self.builder.select_block(condition_block);
+        let length = self.fresh();
+        self.builder.emit(Instruction::ListLen {
+            dest: length,
+            list,
+            element: element.clone(),
+        });
+        let zero = self.builder.const_int(0, Type::NaturalNumber);
+        let nonempty = self.builder.binary(BinaryOp::GreaterThan, length, zero);
+        self.builder.terminate(Terminator::Branch {
+            condition: nonempty,
+            then_block: body_block,
+            else_block: exit_block,
+        });
+
+        self.builder.select_block(body_block);
+        let zero_index = self.builder.const_int(0, Type::WholeNumber);
+        let owned_element = self.fresh();
+        self.builder.emit(Instruction::ListRemoveAt {
+            dest: owned_element,
+            list,
+            index: zero_index,
+            element: element.clone(),
+        });
+        let variable_scope = self.scopes.len();
+        self.scopes.push(LowerScope::default());
+        let variable_slot = self.fresh();
+        self.builder.emit(Instruction::Alloca {
+            dest: variable_slot,
+            ty: element.clone(),
+        });
+        self.builder.emit(Instruction::Reinitialize {
+            pointer: variable_slot,
+            value: owned_element,
+        });
+        self.configure_drops(variable_slot, &element, true);
+        self.declare(&variable.name, variable_slot, element);
+        let saved_dead = self.dead_places.clone();
+        self.loops.push((exit_block, condition_block, outer_depth));
+        let body_falls = self.lower_block(body)?;
+        self.loops.pop();
+        if body_falls {
+            self.emit_drop_scope(variable_scope);
+            self.builder.terminate(Terminator::Jump(condition_block));
+        }
+        self.dead_places = saved_dead;
+        self.scopes.pop();
+
+        self.builder.select_block(exit_block);
+        self.emit_drop_scope(outer_depth);
+        self.scopes.pop();
+        Ok(true)
+    }
+
+    fn lower_moving_map_iteration(
+        &mut self,
+        map: ValueId,
+        key: Type,
+        value: Type,
+        key_binding: &ast::Identifier,
+        value_binding: &ast::Identifier,
+        body: &Block,
+    ) -> Result<bool, String> {
+        let outer_depth = self.scopes.len();
+        self.scopes.push(LowerScope::default());
+        let map_slot = self.fresh();
+        let map_ty = Type::Map(Box::new(key.clone()), Box::new(value.clone()));
+        self.builder.emit(Instruction::Alloca {
+            dest: map_slot,
+            ty: map_ty.clone(),
+        });
+        self.builder.emit(Instruction::Reinitialize {
+            pointer: map_slot,
+            value: map,
+        });
+        self.configure_drops(map_slot, &map_ty, true);
+        self.declare(&format!("__moving_map_{}", map_slot.0), map_slot, map_ty);
+
+        let index_slot = self.fresh();
+        self.builder.emit(Instruction::Alloca {
+            dest: index_slot,
+            ty: Type::WholeNumber,
+        });
+        let zero = self.builder.const_int(0, Type::WholeNumber);
+        self.builder.emit(Instruction::Reinitialize {
+            pointer: index_slot,
+            value: zero,
+        });
+        let condition_block = self.builder.create_block("map_move_condition");
+        let check_block = self.builder.create_block("map_move_check_slot");
+        let entry_block = self.builder.create_block("map_move_entry");
+        let increment_block = self.builder.create_block("map_move_increment");
+        let exit_block = self.builder.create_block("map_move_exit");
+        self.builder.terminate(Terminator::Jump(condition_block));
+
+        self.builder.select_block(condition_block);
+        let index = self.fresh();
+        self.builder.emit(Instruction::Load {
+            dest: index,
+            pointer: index_slot,
+        });
+        let capacity = self.fresh();
+        self.builder.emit(Instruction::MapCapacity {
+            dest: capacity,
+            map,
+            key: key.clone(),
+            value: value.clone(),
+        });
+        let signed_capacity = self.fresh();
+        self.builder.emit(Instruction::Convert {
+            dest: signed_capacity,
+            value: capacity,
+            target: Type::WholeNumber,
+        });
+        let in_bounds = self
+            .builder
+            .binary(BinaryOp::LessThan, index, signed_capacity);
+        self.builder.terminate(Terminator::Branch {
+            condition: in_bounds,
+            then_block: check_block,
+            else_block: exit_block,
+        });
+
+        self.builder.select_block(check_block);
+        let state = self.fresh();
+        self.builder.emit(Instruction::MapSlotState {
+            dest: state,
+            map,
+            index,
+            key: key.clone(),
+            value: value.clone(),
+        });
+        let occupied = self.builder.const_int(1, Type::Byte);
+        let is_occupied = self.builder.binary(BinaryOp::Equal, state, occupied);
+        self.builder.terminate(Terminator::Branch {
+            condition: is_occupied,
+            then_block: entry_block,
+            else_block: increment_block,
+        });
+
+        self.builder.select_block(entry_block);
+        let owned_key = self.fresh();
+        self.builder.emit(Instruction::MapTakeSlotKey {
+            dest: owned_key,
+            map,
+            index,
+            key: key.clone(),
+            value: value.clone(),
+        });
+        let owned_value = self.fresh();
+        self.builder.emit(Instruction::MapTakeSlotValue {
+            dest: owned_value,
+            map,
+            index,
+            key: key.clone(),
+            value: value.clone(),
+        });
+        let variable_scope = self.scopes.len();
+        self.scopes.push(LowerScope::default());
+        let key_slot = self.fresh();
+        self.builder.emit(Instruction::Alloca {
+            dest: key_slot,
+            ty: key.clone(),
+        });
+        self.builder.emit(Instruction::Reinitialize {
+            pointer: key_slot,
+            value: owned_key,
+        });
+        self.configure_drops(key_slot, &key, true);
+        self.declare(&key_binding.name, key_slot, key.clone());
+        let value_slot = self.fresh();
+        self.builder.emit(Instruction::Alloca {
+            dest: value_slot,
+            ty: value.clone(),
+        });
+        self.builder.emit(Instruction::Reinitialize {
+            pointer: value_slot,
+            value: owned_value,
+        });
+        self.configure_drops(value_slot, &value, true);
+        self.declare(&value_binding.name, value_slot, value.clone());
+        let saved_dead = self.dead_places.clone();
+        self.loops.push((exit_block, increment_block, outer_depth));
+        let body_falls = self.lower_block(body)?;
+        self.loops.pop();
+        if body_falls {
+            self.emit_drop_scope(variable_scope);
+            self.builder.terminate(Terminator::Jump(increment_block));
+        }
+        self.dead_places = saved_dead;
+        self.scopes.pop();
+
+        self.builder.select_block(increment_block);
+        let current = self.fresh();
+        self.builder.emit(Instruction::Load {
+            dest: current,
+            pointer: index_slot,
+        });
+        let one = self.builder.const_int(1, Type::WholeNumber);
+        let next = self.builder.binary(BinaryOp::Add, current, one);
+        self.builder.emit(Instruction::Store {
+            pointer: index_slot,
+            value: next,
+        });
+        self.builder.terminate(Terminator::Jump(condition_block));
+
+        self.builder.select_block(exit_block);
+        self.emit_drop_scope(outer_depth);
+        self.scopes.pop();
+        Ok(true)
+    }
+
     #[allow(clippy::type_complexity)]
     fn lower_place_with_info(
         &mut self,
@@ -2009,8 +3111,28 @@ impl<'a> Lowerer<'a> {
                 path.push(field.name.clone());
                 Ok((dest, field_ty, root_slot, path))
             }
-            PlaceKind::Index { .. } => {
-                Err("indexed places are not supported by the native subset yet".to_owned())
+            PlaceKind::Index { base, index } => {
+                let (base_pointer, base_ty, root_slot, path) = self.lower_place_with_info(base)?;
+                let base_ty = self.strip_views(&base_ty);
+                let Type::List(element) = base_ty else {
+                    return Err(format!(
+                        "native indexed place requires a list, found `{base_ty}`"
+                    ));
+                };
+                let list = self.fresh();
+                self.builder.emit(Instruction::Load {
+                    dest: list,
+                    pointer: base_pointer,
+                });
+                let index_value = self.lower_expression(index)?;
+                let pointer = self.fresh();
+                self.builder.emit(Instruction::ListGetPtr {
+                    dest: pointer,
+                    list,
+                    index: index_value,
+                    element: (*element).clone(),
+                });
+                Ok((pointer, *element, root_slot, path))
             }
             PlaceKind::Missing => Err("missing place".to_owned()),
         }
@@ -2060,6 +3182,37 @@ impl<'a> Lowerer<'a> {
                 });
                 path.push(field.name.clone());
                 Ok(Some((dest, field_ty, root_slot, path)))
+            }
+            ExpressionKind::Index { receiver, index } => {
+                let base_ty = self.strip_views(&self.expr_type(receiver)?);
+                let Type::List(element) = base_ty else {
+                    return Ok(None);
+                };
+                let receiver_place = self.lower_place_expression(receiver)?;
+                let (list, root_slot, path) = if let Some((pointer, _, root, path)) = receiver_place
+                {
+                    let list = self.fresh();
+                    self.builder.emit(Instruction::Load {
+                        dest: list,
+                        pointer,
+                    });
+                    (list, root, path)
+                } else {
+                    (
+                        self.lower_expression(receiver)?,
+                        ValueId(u32::MAX),
+                        Vec::new(),
+                    )
+                };
+                let index_value = self.lower_expression(index)?;
+                let pointer = self.fresh();
+                self.builder.emit(Instruction::ListGetPtr {
+                    dest: pointer,
+                    list,
+                    index: index_value,
+                    element: (*element).clone(),
+                });
+                Ok(Some((pointer, *element, root_slot, path)))
             }
             ExpressionKind::Parenthesized(inner) => self.lower_place_expression(inner),
             _ => Ok(None),
@@ -2252,6 +3405,14 @@ impl<'a> Lowerer<'a> {
                 self.builder.emit(Instruction::Load { dest, pointer: ptr });
                 Ok(dest)
             }
+            ExpressionKind::Index { .. } => {
+                let Some((pointer, _, _, _)) = self.lower_place_expression(expression)? else {
+                    return Err("native indexing currently requires a list place".to_owned());
+                };
+                let dest = self.fresh();
+                self.builder.emit(Instruction::Load { dest, pointer });
+                Ok(dest)
+            }
             ExpressionKind::Some(inner) => {
                 if self.expr_type(inner)? == Type::Nothing {
                     return self.make_variant(expression, 0, Vec::new());
@@ -2418,6 +3579,62 @@ impl<'a> Lowerer<'a> {
                 });
                 Ok(dest)
             }
+            ExpressionKind::Collection(entries) => {
+                let collection_ty = self.expr_type(expression)?;
+                match collection_ty {
+                    Type::List(element) => {
+                        if entries.iter().any(|entry| entry.value.is_some()) {
+                            return Err("list literal contains a map entry".to_owned());
+                        }
+                        let list = self.fresh();
+                        self.builder.emit(Instruction::ListNew {
+                            dest: list,
+                            element: (*element).clone(),
+                        });
+                        for entry in entries {
+                            let value = self.lower_owned_value(&entry.element)?;
+                            let dest = self.fresh();
+                            self.builder.emit(Instruction::ListPush {
+                                dest,
+                                list,
+                                value,
+                                element: (*element).clone(),
+                            });
+                        }
+                        Ok(list)
+                    }
+                    Type::Map(key, value_ty) => {
+                        let map = self.fresh();
+                        self.builder.emit(Instruction::MapNew {
+                            dest: map,
+                            key: (*key).clone(),
+                            value: (*value_ty).clone(),
+                        });
+                        for entry in entries {
+                            let Some(value_expression) = &entry.value else {
+                                return Err("map literal entry is missing its value".to_owned());
+                            };
+                            let key_value = self.lower_owned_value(&entry.element)?;
+                            let value = self.lower_owned_value(value_expression)?;
+                            let previous = self.fresh();
+                            self.builder.emit(Instruction::MapInsert {
+                                dest: previous,
+                                map,
+                                key_operand: key_value,
+                                value_operand: value,
+                                key: (*key).clone(),
+                                value: (*value_ty).clone(),
+                                hash_callback: map_hash_callback_symbol(&key),
+                                eq_callback: map_eq_callback_symbol(&key),
+                                key_drop_callback: collection_drop_callback_symbol(&key),
+                            });
+                            self.emit_cleanup_complete(previous, &Type::Option(value_ty.clone()))?;
+                        }
+                        Ok(map)
+                    }
+                    other => Err(format!("collection literal has unsupported type `{other}`")),
+                }
+            }
             ExpressionKind::Call { callee, arguments } => {
                 let Some(call) = self.typed.calls.get(&expression.id).cloned() else {
                     return Err("missing resolved call during lowering".to_owned());
@@ -2491,13 +3708,6 @@ impl<'a> Lowerer<'a> {
                             );
                         };
                         let _ = canonical;
-                        let structure = self
-                            .interface
-                            .structures
-                            .values()
-                            .find(|structure| &structure.canonical == name)
-                            .cloned()
-                            .ok_or_else(|| format!("unknown structure `{name}`"))?;
                         let mut values = Vec::new();
                         for argument in arguments {
                             let value = self.lower_owned_value(&argument.value)?;
@@ -2515,18 +3725,21 @@ impl<'a> Lowerer<'a> {
                             dest: slot,
                             ty: expr_ty.clone(),
                         });
-                        for (index, field) in structure.fields.iter().enumerate() {
+                        let fields = self
+                            .structure_fields(&expr_ty)
+                            .ok_or_else(|| format!("unknown structure `{name}`"))?;
+                        for (index, (field_name, field_ty)) in fields.iter().enumerate() {
                             let value = values
                                 .iter()
-                                .find(|(name, _)| name == &field.name)
+                                .find(|(name, _)| name == field_name)
                                 .map(|(_, value)| *value)
-                                .ok_or_else(|| format!("missing field `{}`", field.name))?;
+                                .ok_or_else(|| format!("missing field `{field_name}`"))?;
                             let ptr = self.fresh();
                             self.builder.emit(Instruction::FieldPtr {
                                 dest: ptr,
                                 base: slot,
                                 index: index as u32,
-                                field_ty: field.ty.clone(),
+                                field_ty: field_ty.clone(),
                             });
                             self.builder.emit(Instruction::Store {
                                 pointer: ptr,
@@ -2544,6 +3757,7 @@ impl<'a> Lowerer<'a> {
                         name: method,
                         receiver,
                     } => {
+                        let receiver = self.subst_ty(&receiver);
                         let ExpressionKind::Field {
                             receiver: receiver_expr,
                             ..
@@ -2551,10 +3765,250 @@ impl<'a> Lowerer<'a> {
                         else {
                             return Err("method call without receiver".to_owned());
                         };
-                        let (contract, info) =
-                            self.find_method_impl(&receiver, &method).ok_or_else(|| {
-                                format!("method `{method}` not found for `{receiver}`")
-                            })?;
+                        match self.strip_views(&receiver) {
+                            Type::List(element) => {
+                                let element = *element;
+                                let list = self.lower_expression(receiver_expr)?;
+                                let dest = self.fresh();
+                                match method.as_str() {
+                                    "length" if arguments.is_empty() => {
+                                        self.builder.emit(Instruction::ListLen {
+                                            dest,
+                                            list,
+                                            element,
+                                        });
+                                        return Ok(dest);
+                                    }
+                                    "capacity" if arguments.is_empty() => {
+                                        self.builder.emit(Instruction::ListCapacity {
+                                            dest,
+                                            list,
+                                            element,
+                                        });
+                                        return Ok(dest);
+                                    }
+                                    "is_empty" if arguments.is_empty() => {
+                                        let length = self.fresh();
+                                        self.builder.emit(Instruction::ListLen {
+                                            dest: length,
+                                            list,
+                                            element,
+                                        });
+                                        let zero = self.builder.const_int(0, Type::NaturalNumber);
+                                        return Ok(self.builder.binary(
+                                            BinaryOp::Equal,
+                                            length,
+                                            zero,
+                                        ));
+                                    }
+                                    "push" if arguments.len() == 1 => {
+                                        let value = self.lower_owned_value(&arguments[0].value)?;
+                                        self.builder.emit(Instruction::ListPush {
+                                            dest,
+                                            list,
+                                            value,
+                                            element,
+                                        });
+                                        return Ok(dest);
+                                    }
+                                    "get" if arguments.len() == 1 => {
+                                        let index = self.lower_expression(&arguments[0].value)?;
+                                        self.builder.emit(Instruction::ListGetOption {
+                                            dest,
+                                            list,
+                                            index,
+                                            element,
+                                        });
+                                        return Ok(dest);
+                                    }
+                                    "pop" if arguments.is_empty() => {
+                                        self.builder.emit(Instruction::ListPop {
+                                            dest,
+                                            list,
+                                            element,
+                                        });
+                                        return Ok(dest);
+                                    }
+                                    "insert_at" if arguments.len() == 2 => {
+                                        let index = self.lower_expression(&arguments[0].value)?;
+                                        let value = self.lower_owned_value(&arguments[1].value)?;
+                                        self.builder.emit(Instruction::ListInsertAt {
+                                            dest,
+                                            list,
+                                            index,
+                                            value,
+                                            element,
+                                        });
+                                        return Ok(dest);
+                                    }
+                                    "remove_at" if arguments.len() == 1 => {
+                                        let index = self.lower_expression(&arguments[0].value)?;
+                                        self.builder.emit(Instruction::ListRemoveAt {
+                                            dest,
+                                            list,
+                                            index,
+                                            element,
+                                        });
+                                        return Ok(dest);
+                                    }
+                                    "clear" if arguments.is_empty() => {
+                                        self.builder.emit(Instruction::ListClear {
+                                            dest,
+                                            list,
+                                            element: element.clone(),
+                                            drop_callback: collection_drop_callback_symbol(
+                                                &element,
+                                            ),
+                                        });
+                                        return Ok(dest);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Type::Map(key, value) => {
+                                let map = self.lower_expression(receiver_expr)?;
+                                if method == "length" && arguments.is_empty() {
+                                    let dest = self.fresh();
+                                    self.builder.emit(Instruction::MapLen {
+                                        dest,
+                                        map,
+                                        key: *key,
+                                        value: *value,
+                                    });
+                                    return Ok(dest);
+                                }
+                                if method == "is_empty" && arguments.is_empty() {
+                                    let length = self.fresh();
+                                    self.builder.emit(Instruction::MapLen {
+                                        dest: length,
+                                        map,
+                                        key: *key,
+                                        value: *value,
+                                    });
+                                    let zero = self.builder.const_int(0, Type::NaturalNumber);
+                                    return Ok(self.builder.binary(BinaryOp::Equal, length, zero));
+                                }
+                                if method == "contains" && arguments.len() == 1 {
+                                    let mut tokens = Vec::new();
+                                    let key_operand = self.lower_view_value(
+                                        &arguments[0].value,
+                                        false,
+                                        &mut tokens,
+                                    )?;
+                                    let dest = self.fresh();
+                                    self.builder.emit(Instruction::MapContains {
+                                        dest,
+                                        map,
+                                        key_operand,
+                                        key: *key.clone(),
+                                        value: *value.clone(),
+                                        hash_callback: map_hash_callback_symbol(&key),
+                                        eq_callback: map_eq_callback_symbol(&key),
+                                    });
+                                    for token in tokens.into_iter().rev() {
+                                        self.builder.emit(Instruction::EndBorrow { borrow: token });
+                                    }
+                                    return Ok(dest);
+                                }
+                                if method == "get" && arguments.len() == 1 {
+                                    let mut tokens = Vec::new();
+                                    let key_operand = self.lower_view_value(
+                                        &arguments[0].value,
+                                        false,
+                                        &mut tokens,
+                                    )?;
+                                    let dest = self.fresh();
+                                    self.builder.emit(Instruction::MapGetOption {
+                                        dest,
+                                        map,
+                                        key_operand,
+                                        key: *key.clone(),
+                                        value: *value.clone(),
+                                        hash_callback: map_hash_callback_symbol(&key),
+                                        eq_callback: map_eq_callback_symbol(&key),
+                                    });
+                                    for token in tokens.into_iter().rev() {
+                                        self.builder.emit(Instruction::EndBorrow { borrow: token });
+                                    }
+                                    return Ok(dest);
+                                }
+                                if method == "insert" && arguments.len() == 2 {
+                                    let key_operand =
+                                        self.lower_owned_value(&arguments[0].value)?;
+                                    let value_operand =
+                                        self.lower_owned_value(&arguments[1].value)?;
+                                    let dest = self.fresh();
+                                    self.builder.emit(Instruction::MapInsert {
+                                        dest,
+                                        map,
+                                        key_operand,
+                                        value_operand,
+                                        key: *key.clone(),
+                                        value: *value.clone(),
+                                        hash_callback: map_hash_callback_symbol(&key),
+                                        eq_callback: map_eq_callback_symbol(&key),
+                                        key_drop_callback: collection_drop_callback_symbol(&key),
+                                    });
+                                    return Ok(dest);
+                                }
+                                if method == "remove" && arguments.len() == 1 {
+                                    let mut tokens = Vec::new();
+                                    let key_operand = self.lower_view_value(
+                                        &arguments[0].value,
+                                        false,
+                                        &mut tokens,
+                                    )?;
+                                    let dest = self.fresh();
+                                    self.builder.emit(Instruction::MapRemove {
+                                        dest,
+                                        map,
+                                        key_operand,
+                                        key: *key.clone(),
+                                        value: *value.clone(),
+                                        hash_callback: map_hash_callback_symbol(&key),
+                                        eq_callback: map_eq_callback_symbol(&key),
+                                        key_drop_callback: collection_drop_callback_symbol(&key),
+                                    });
+                                    for token in tokens.into_iter().rev() {
+                                        self.builder.emit(Instruction::EndBorrow { borrow: token });
+                                    }
+                                    return Ok(dest);
+                                }
+                                if method == "clear" && arguments.is_empty() {
+                                    let dest = self.fresh();
+                                    self.builder.emit(Instruction::MapClear {
+                                        dest,
+                                        map,
+                                        key: *key.clone(),
+                                        value: *value.clone(),
+                                        key_drop_callback: collection_drop_callback_symbol(&key),
+                                        value_drop_callback: collection_drop_callback_symbol(
+                                            &value,
+                                        ),
+                                    });
+                                    return Ok(dest);
+                                }
+                            }
+                            _ => {}
+                        }
+                        let Some((contract, info)) = self.find_method_impl(&receiver, &method)
+                        else {
+                            let base = self.strip_views(&receiver);
+                            let mut tokens = Vec::new();
+                            if let Some(value) = self.lower_builtin_contract_method(
+                                &method,
+                                &base,
+                                receiver_expr,
+                                arguments,
+                                &mut tokens,
+                            )? {
+                                for token in tokens.into_iter().rev() {
+                                    self.builder.emit(Instruction::EndBorrow { borrow: token });
+                                }
+                                return Ok(value);
+                            }
+                            return Err(format!("method `{method}` not found for `{receiver}`"));
+                        };
                         let symbol = impl_symbol(&contract, &receiver, &info.name);
                         let mut tokens = Vec::new();
                         let receiver_value = match info.receiver {
@@ -2609,6 +4063,38 @@ impl<'a> Lowerer<'a> {
                         self.builder.emit(Instruction::Copy {
                             dest,
                             source: value,
+                        });
+                        Ok(dest)
+                    }
+                    ResolvedCall::Builtin { name } if name == "new_list" => {
+                        let Type::List(element) = self.expr_type(expression)? else {
+                            return Err("`new_list` did not resolve to a list type".to_owned());
+                        };
+                        let dest = self.fresh();
+                        if let Some(argument) = arguments.first() {
+                            let capacity = self.lower_expression(&argument.value)?;
+                            self.builder.emit(Instruction::ListWithCapacity {
+                                dest,
+                                capacity,
+                                element: *element,
+                            });
+                        } else {
+                            self.builder.emit(Instruction::ListNew {
+                                dest,
+                                element: *element,
+                            });
+                        }
+                        Ok(dest)
+                    }
+                    ResolvedCall::Builtin { name } if name == "new_map" => {
+                        let Type::Map(key, value) = self.expr_type(expression)? else {
+                            return Err("`new_map` did not resolve to a map type".to_owned());
+                        };
+                        let dest = self.fresh();
+                        self.builder.emit(Instruction::MapNew {
+                            dest,
+                            key: *key,
+                            value: *value,
                         });
                         Ok(dest)
                     }
@@ -2699,21 +4185,39 @@ impl<'a> Lowerer<'a> {
                         });
                         Ok(dest)
                     }
-                    ResolvedCall::Function { canonical, .. } => {
+                    ResolvedCall::Function {
+                        canonical,
+                        type_arguments,
+                    } => {
                         let info = self
                             .interface
                             .functions
                             .values()
                             .find(|f| f.canonical == canonical)
                             .cloned();
+                        let substituted_args: Vec<Type> =
+                            type_arguments.iter().map(|ty| self.subst_ty(ty)).collect();
+                        let callee = if info.as_ref().is_some_and(|info| !info.generics.is_empty())
+                        {
+                            self.mono
+                                .symbol_for(&canonical, &substituted_args)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "internal error: no monomorphized instance for `{canonical}` with arguments {substituted_args:?}"
+                                    )
+                                })?
+                                .to_owned()
+                        } else {
+                            canonical.clone()
+                        };
                         let mut tokens = Vec::new();
                         let mut values = Vec::new();
                         for (index, argument) in arguments.iter().enumerate() {
-                            let value = match info
+                            let parameter_ty = info
                                 .as_ref()
                                 .and_then(|info| info.parameters.get(index))
-                                .map(|parameter| &parameter.ty)
-                            {
+                                .map(|parameter| self.subst_ty(&parameter.ty));
+                            let value = match parameter_ty {
                                 Some(Type::Borrowed(_)) => {
                                     self.lower_view_value(&argument.value, false, &mut tokens)?
                                 }
@@ -2732,7 +4236,7 @@ impl<'a> Lowerer<'a> {
                         };
                         self.builder.emit(Instruction::Call {
                             dest,
-                            callee: canonical,
+                            callee,
                             arguments: values,
                             result: result_type.clone(),
                         });

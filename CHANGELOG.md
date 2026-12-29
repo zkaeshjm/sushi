@@ -4,6 +4,173 @@ All notable changes to the Sushi language project are recorded here. The project
 follows a milestone-based pre-1.0 process; the language version is `0.1-draft` until the
 Phase 1 specification is ratified.
 
+## [Unreleased] — Native collections completion (Milestone 18.7)
+
+### Added
+
+- Added List initial-capacity construction (`new_list()` and `new_list(n)`) and
+  `capacity()`, backed by typed SIR operations, verifier checks, LLVM calls and the
+  shared aligned runtime allocator. Clear/removal retain allocated capacity.
+- Added moving Map iteration through existing typed slot-take operations. Yielded
+  entries are tombstoned before continuing; normal and early exits deterministically
+  drop yielded bindings and remaining occupied entries.
+- Fixed collection borrow retention for stored `option of borrowed T` results and
+  added List/Map structural-mutation rejection tests.
+- Added Map collision-chain delete/reinsert/resize/replacement/take tests and native
+  Map break/return cleanup tests covering tombstones, Box values and nested Lists.
+- Added List moving-iteration cleanup tests, runtime Map drop-callback counters,
+  non-Copy Map rehash/replacement/removal cleanup coverage, malformed SIR collection
+  verifier tests, and borrowed collection helper-return checks.
+- Added optimized List, Map, nested-collection and constant-hash collision benchmark
+  workloads including collision-heavy lookups, with exact-output checks, separate
+  compilation/execution timings, five
+  samples after warmup, executable size, peak RSS and environment/IR observations.
+  Allocation counts are not measured.
+
+### Known limits
+
+- Borrowed collection results remain live through local scope exit; safe mutation
+  after last use can be conservatively rejected. No CFG liveness-based borrow release
+  was added.
+- Allocation failure follows the existing runtime abort policy. Collection benchmark
+  coverage is representative rather than exhaustive.
+- M18 is complete for the documented native subset. Last-use borrow release remains
+  a precision improvement, and allocation failure keeps the existing abort policy.
+
+## [Unreleased] — Generic monomorphization (Milestone 17)
+
+### Added
+
+- **Dedicated monomorphization phase (`sushi-mono`).** New crate between type
+  checking and SIR lowering. `monomorphize(module, interface, catalog, typed)`
+  discovers concrete instances of generic functions from non-generic roots,
+  substitutes enclosing instance environments, caches/deduplicates by symbol, and
+  returns a deterministically sorted `MonoProgram`. Generic structures/choices keep
+  parameterised layout templates while every concrete `Type::Named` instantiation is
+  validated. `sushi-lower::lower_module` now consumes `MonoProgram`; the old
+  demand worklist and lossy symbol helpers were removed.
+- **Concrete-only SIR/LLVM path.** `sushi-mono` rejects unresolved `Type::Parameter`,
+  `SelfType`, inference `Variable` and `Error` in concrete arguments/signatures and
+  validates contract bounds/arity with `implemented_contract`. Wrong arity,
+  malformed types or missing local generic bodies report `E0318`
+  (`INVALID_INSTANTIATION`); expanding generic recursion beyond depth 64 or 4096
+  distinct instances reports `E0319` (`EXPANDING_INSTANTIATION`) with a bounded
+  instantiation chain. `sushi-ir::verify_module` rejects unresolved types in
+  functions/instructions/values while allowing declared template parameters only in
+  layout templates. No LLVM workaround or placeholder substitution exists.
+- **Collision-free deterministic symbols.** Generic instances use
+  `__sushi_mono__` length/tag-prefixed hexadecimal structural symbols; LLVM
+  `mangle_symbol` now emits injective `__s`-prefixed byte encodings (`_` → `__`,
+  other bytes → `_hh`). Repeated compilation produces identical LLVM IR.
+- **Per-instance ownership checking.** `sushi-ownership` skips generic templates in
+  the normal walk and checks each concrete instance through
+  `check_ownership_instance`, substituting concrete types into a synthetic module,
+  interface and typed tables. Call handling substitutes resolved `type_arguments`;
+  concrete Copy vs non-Copy move/borrow behavior is enforced.
+- **Native generic support and expected-type inference.** Generic functions,
+  structures, choices, nested/multiple type arguments, recursive generic functions,
+  user/built-in contract bounds, boxed generic payloads, cleanup and concrete
+  recursive generic choices (`Tree of T`) compile and run natively. Payload-free
+  generic choice values such as `Tree.leaf` infer type arguments from the expected
+  type and otherwise report `E0306`. Imported generic bodies are rejected with
+  `E0318` instead of emitting unresolved calls.
+- **Tests and verification.** 21 new tests: 7 `sushi-mono` monomorphization tests,
+  9 `sushi-driver` generic native/diagnostic tests, 2 generic ownership-instance
+  tests, 2 SIR concrete-type verifier tests and 1 LLVM mangling test, bringing the
+  workspace suite to **227 tests**. `cargo fmt --all -- --check`, clippy with
+  `-D warnings` and `cargo test --workspace` pass.
+- **Generic benchmarks.** New `benchmarks/run_generic_benchmarks.py` compares generic
+  Sushi, handwritten concrete Sushi and generic Rust on `generic_ops` and
+  `generic_tree` with exact-output checks, min/median over 5 runs, executable sizes,
+  RSS, allocation-like call checks and IR observations under
+  `benchmarks/results/generic_*`. Recorded mins: `generic_ops` 6.420 / 6.368 /
+  1.680 ms and `generic_tree` 944.756 / 763.203 / 644.475 ms (generic / concrete /
+  Rust); no zero-cost claim is made.
+- **Docs.** New `architecture/monomorphization.md`; updated
+  `architecture/master-implementation-status.md`, `architecture/roadmap.md`,
+  `architecture/algebraic-types.md`, `architecture/compiler-architecture.md`,
+  `architecture/repository-architecture.md`, `specification/type-system.md`,
+  READMEs, `benchmarks/README.md` and this changelog.
+
+### Known limits
+
+- No explicit call-site generic argument syntax; instantiation is inferred and
+  payload-free generic choices need an expected type.
+- Imported generic bodies require cross-module instance generation (rejected
+  natively with `E0318`); generic methods/user impls and trait objects remain out of
+  v0.1 scope.
+- Generic templates are ownership-checked per demanded concrete instance; code size
+  grows with instances up to the bounded cap.
+- Native collections (`list`/`map`) and closures remain Milestones 18–19.
+
+## [Unreleased] — Typed shared-payload choice representation (Milestone 16)
+
+### Added
+
+- **Typed shared payload storage.** The enum's shared storage field is now the
+  largest variant's payload struct type instead of a byte array; active variants
+  store/extract through a `bitcast` to their own payload struct. Scratch slots are
+  zero-initialized before construction, eliminating uninitialized payload reads.
+- **Canonical storage choice.** `DataLayout::largest_payload_fields` is the single
+  source of the storage-type choice; sizes/offsets/alignment are unchanged.
+- **Measured improvement.** SROA scalarizes per typed field, restoring most of the
+  shared-layout regression: `option` 120→66 ms, `variant` 153→51 ms, `nested`
+  290→98 ms, `large_choice` 136→26 ms, `recursive` 3414→1703 ms; `errors` is now
+  faster than Rust in the recorded run. `box_alloc` remains allocator/glue-bound.
+- **Tests/docs.** 206 tests pass; benchmarks/results, README, algebraic-types.md,
+  master implementation status updated.
+
+## [Unreleased] — Heap provenance soundness hardening (Milestone 15)
+
+### Added
+
+- **Path-sensitive memory-slot model in `sushi_ir::box_liveness`.** The data flow
+  now carries slot may-sets and per-value provenance in a `Frame`; slot writes
+  replace contents on the current path, slot reads consume the current may-set,
+  and branch/loop joins merge slot contents. Reinitialization/reallocation after a
+  free is accepted while stale aliases of earlier instances stay rejected; a
+  branch-merged slot (may hold A or B) invalidates both on free.
+- **Borrowed-parameter body check.** A callee that frees a `borrowed`/`changing`
+  box-view parameter is rejected; owned box parameters may be consumed. External
+  functions remain conservative.
+- **Tests.** 4 new SIR tests (distinct reinit identities, branch-merged slot
+  invalidation, borrowed param freed rejected, owned param freed valid) bring the
+  workspace suite to **206 tests**. Full master status in
+  `architecture/master-implementation-status.md`.
+- **Docs.** ownership-analysis/algebraic-types/spec/README/roadmap/changelog
+  updated. Performance unchanged (compile-time-only analysis).
+
+## [Unreleased] — Heap provenance, alias tracking and interprocedural ownership contracts
+
+### Added — milestone 14
+
+- **Stable allocation identities.** `sushi_ir::box_liveness` now keys box states by
+  explicit allocation identities (fresh per `AllocBox`, distinct from SSA
+  `ValueId`s), stable across copies/slot loads/derivations, transferred on moves,
+  invalidated by `FreeBox`, and recreated on slot reinitialization.
+- **Provenance domain and memory-slot analysis.** Each box value carries a set of
+  allocation identities; box slots record a may-set so branch/loop joins merge slot
+  contents conservatively. Unknown provenance is an explicit fresh per-value tag.
+  Aliases through `Copy`, slot `Load`/`Store`/`MoveOut`, `MakeVariant`,
+  `VariantField` and nested box derefs are connected when provable.
+- **Interprocedural ownership contracts.** Function summaries derived from
+  signatures classify owned box parameters (consumed), borrowed box views (caller
+  keeps ownership) and box results (returned-owned). Calls to functions without a
+  verified summary are conservative: the allocation may be freed or retained, so
+  later uses are rejected as possibly invalid.
+- **Verifier rules.** Rejects use-after-free through any tracked alias, double-free
+  through different aliases, returning/passing freed allocations, invalid
+  ownership transfer at call boundaries, and unsafe branch joins with allocation
+  states. Preserves valid compiler-generated conditional drop glue.
+- **Tests.** Six new SIR provenance/contract tests (memory-slot alias,
+  reinitialization identities, owned call consumption valid+invalid, conservative
+  external calls, returned owned boxes) bring the workspace suite to **202 tests**;
+  fmt/clippy clean.
+- **Docs.** `architecture/ownership-analysis.md`, `architecture/algebraic-types.md`
+  and `specification/ownership.md` document allocation identity, the provenance
+  set domain, memory-slot joins, ownership summaries and remaining conservative
+  limitations; roadmap/changelog/READMEs updated.
+
 ## [Unreleased] — Target-aware data layout and path-sensitive box verification
 
 ### Added — milestone 13

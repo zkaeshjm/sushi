@@ -121,8 +121,9 @@ out-of-bounds indexing trap.
   and owned storage are released, deterministically. Dropped values are invalid;
   using a moved value is a compile-time error.
 - **Borrows:** `borrowed T` allows many readers; `changing T` allows one exclusive
-  reader/writer. A borrow is live until its last use (non-lexical lifetimes) and may
-  not outlive or conflict with its owner. Borrows are inferred at call sites and never
+  reader/writer. Temporary borrows end after their call; a stored borrowed result is
+  retained through its local scope. Borrowed views may not outlive or conflict with
+  their owner. Borrows are inferred at call sites and never
   appear in struct fields or closure captures.
 - **Scratch regions:** `within scratch region ... end` allocates region-owned values in
   a bump allocator, runs their destructors at the end, then frees the region. No

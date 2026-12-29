@@ -1,0 +1,29 @@
+define choice ConcreteTree
+    case leaf
+    case node with value as whole number and low as box of ConcreteTree and high as box of ConcreteTree
+end
+
+define make_tree with depth as whole number giving ConcreteTree
+    when depth is equal to 0
+        give back ConcreteTree.leaf
+    end
+    give back ConcreteTree.node(depth, box(make_tree(depth minus 1)), box(make_tree(depth minus 1)))
+end
+
+define fold_tree with seed as whole number and tree as borrowed ConcreteTree giving whole number
+    inspect tree
+    case ConcreteTree.leaf
+        give back seed
+    case ConcreteTree.node(value, low, high)
+        give back value plus fold_tree(seed, low) plus fold_tree(seed, high)
+    end
+end
+
+define main giving nothing
+    remember acc as whole number = 0
+    repeat for each i from 0 to 99999
+        remember tree = make_tree(6)
+        set acc to acc plus fold_tree(0, tree)
+    end
+    show acc
+end

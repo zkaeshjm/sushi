@@ -1,9 +1,14 @@
 # Tests
 
-**Status: Phase 2 complete; Phase 3 core and algebraic-types milestone implemented.**
-The milestone 2.0–4/algebraic + layout/box + target-aware/path-sensitive suites (196 integration tests) live next to their crates
-(`compiler/crates/sushi-source/tests/`, `compiler/crates/sushi-diagnostics/tests/`
-and `compiler/crates/sushi-syntax/tests/`) and run with
+**Status: Phase 2 complete; Phase 3 core and Phase 4 native core implemented through
+M17. M18 native collections is complete for the documented supported subset. The milestone 2.0–4, algebraic,
+layout/box, target-aware/path-sensitive, provenance/contracts, soundness-hardening,
+typed-choice, monomorphization and collection suites (**240 tests**) live next to their crates
+under `compiler/crates/*/tests/` (`sushi-source`, `sushi-diagnostics`, `sushi-syntax`,
+`sushi-hir`, `sushi-types`, `sushi-ownership` including `generic_instances.rs`,
+`sushi-mono` including `monomorphize.rs`, `sushi-ir` including `concrete_types.rs`,
+`sushi-opt`, `sushi-llvm` including `mangling.rs`, `sushi-runtime` collection unit
+tests, and `sushi-driver` native collection integration tests) and run with
 `cargo test --workspace` from `compiler/`. This top-level directory holds only
 reserved suite placeholders; `tests/conformance/` now contains a manifest-driven
 syntax conformance corpus (`manifest.tsv` and `cases/`), while semantic and
@@ -19,7 +24,8 @@ Reserved suites and their owners:
 - `ownership/` — Phase 3 moves, drops, borrows, regions, Sendable checks.
 - `memory/` — Phase 5 drop elaboration, scratch regions, `shared`, arenas,
   sanitizer and allocation-failure tests.
-- `compiler/` — Phase 4 SIR verifier, lowering and LLVM backend tests.
+- `compiler/` — Phase 4 SIR verifier, lowering, monomorphization and LLVM backend
+  tests (colocated in `compiler/crates/`).
 - `integration/` — Phase 4+ complete programs compiled and executed.
 - `regression/` — one test per fixed bug with an issue reference.
 - `fuzz/` — lexer, parser, type checker and SIR verifier fuzz targets.

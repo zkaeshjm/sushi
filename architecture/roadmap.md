@@ -2,11 +2,16 @@
 
 **Status:** Phase 2 complete; Phase 1 review gate open; Phase 3 core, Phase 4 native
 core, the algebraic-types milestone, the shared-payload-layout + box/recursive
-milestone and the target-aware-layout + path-sensitive-box-verifier milestone are
-implemented (196 workspace tests; reproducible benchmarks recorded under
-`benchmarks/`). Phases 4.5–4.6 and 5–8 remain future work; each phase has explicit
-exit criteria and no phase starts before the previous one produces a buildable,
-testable state.
+milestone, the target-aware-layout + path-sensitive-box-verifier milestone, the heap
+provenance/interprocedural ownership-contracts milestone, the heap provenance
+soundness-hardening milestone, the typed shared-payload choice milestone (M16) and the
+generic monomorphization milestone (M17) are implemented (**227 workspace tests**;
+reproducible algebraic and generic benchmarks recorded under `benchmarks/`).
+Milestone 18 (native collections) is complete for its documented supported subset;
+Milestone 19 (closures) remains not started/blocked in
+`architecture/master-implementation-status.md`. Phases 4.5-4.6 and 5-8 remain future
+work; each phase has explicit exit criteria and no phase starts before the previous
+one produces a buildable, testable state.
 
 ## Phase 1 — Research, architecture, specification (documents complete; review gate open)
 
@@ -153,10 +158,13 @@ Small, independently testable milestones:
    exits; runtime drop flags guard conditional/partial destruction.
 6. **4.5 Generics monomorphization, contracts (static dispatch), closures.**
    Boxes (`box`/`unbox`, unique heap ownership, auto-deref borrows, recursive
-   destruction) and recursive choice types are implemented natively; allocation
-   failure aborts with an explicit runtime message after `sushi_alloc_box` fails.
-   Lists/maps, closures, full monomorphization and a pointer-based algebraic
-   representation (to recover shared-layout performance) remain here.
+   destruction), recursive choice types, and deterministic full generic
+   monomorphization (`sushi-mono`: concrete instances only, bounds/arity validation,
+   expanding-recursion diagnostics, collision-free symbols, per-instance ownership
+   checks) are implemented natively; allocation failure aborts with an explicit
+   runtime message after `sushi_alloc_box` fails. Lists/maps, closures, imported
+   generic bodies and a pointer-based algebraic representation (to recover
+   shared-layout performance) remain here.
 7. **4.6 Basic optimization passes: constant folding, DCE, inlining, escape analysis
    metadata; LLVM O2; debug line tables.**
    Exit: representative examples run correctly in debug and release; sanitizer tests

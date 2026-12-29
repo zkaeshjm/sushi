@@ -75,8 +75,11 @@ Drop order is fixed by the specification so that tests can observe and verify it
 
 ## 4. Borrows and lifetime inference
 
-Borrows are tracked statically with non-lexical lifetimes derived from use sites.
-There are no lifetime parameters in v0.1 source. The rules:
+Borrows are tracked statically by the ownership CFG. There are no lifetime
+parameters in v0.1 source. Temporary call borrows end after the call. When a
+borrowed result is stored in a local, its borrow tokens are retained until that
+local's lexical scope ends; the current implementation does not yet release these
+tokens at last use. The rules:
 
 - At any program point a place is either unborrowed, immutably borrowed by any number
   of live `borrowed` views, or exclusively borrowed by one live `changing` view.
@@ -84,10 +87,12 @@ There are no lifetime parameters in v0.1 source. The rules:
   through compatible borrows. A `changing` view grants read/write access; a `borrowed`
   view grants read-only access.
 - A borrow is live from its creation (explicit or at a call with a borrowed parameter)
-  until its last use, including uses of any value derived from it (including returned
-  `option of borrowed T`).
-- An owned value cannot be dropped while borrowed. Non-lexical lifetimes allow a
-  borrow to end before scope exit when the view is no longer used.
+  through temporary call completion or, for a stored borrowed result, through the
+  result local's scope. Nested `option`/`result` wrappers and borrowed helper results
+  preserve the receiver/argument borrow.
+- An owned value cannot be dropped while borrowed. Stored results may conservatively
+  keep a borrow beyond its last use, so a mutation later in the same scope can be
+  rejected.
 - Borrowed views may not escape: they cannot be returned unless tied to an input by
   the elision rule, cannot be stored in struct/choice fields, and cannot be captured by
   closures (closures capture by value).
@@ -96,22 +101,18 @@ There are no lifetime parameters in v0.1 source. The rules:
 - `shared T` and `box of T` implicitly dereference for reads and borrows. A `box of T`
   can only be opened by moving the box: `unbox(b)` or pattern `box(p)`.
 
-### Elision rules for borrowed return values
+### Borrowed return values
 
-A return type may contain `borrowed`/`changing` only at top level or nested in
-`option`/`result`. The lifetime of returned borrows is determined by:
-
-1. If the function or method has a receiver that is borrowed (`this` default or
-   `changing this`), all returned borrows are tied to the receiver's borrow.
-2. Otherwise, if there is exactly one borrowed parameter, returned borrows are tied to
-   it.
-3. Otherwise (zero or multiple borrowed parameters and no receiver), a return type
-   containing a borrow is a compile-time error; the API must be redesigned (no
-   explicit lifetime syntax in v0.1).
+A return type may contain `borrowed` at top level or nested in `option`/`result`.
+Returned borrows must derive from a borrowed receiver or borrowed/changing parameter;
+the ownership checker rejects a borrow derived from an owned local or owned
+collection parameter. With no explicit lifetime syntax, if a call supplies multiple
+borrowed parameters and returns a borrow, the caller conservatively retains all
+borrowed argument loans for the stored result's scope.
 
 Returned borrows are immutable views; returning `changing T` is forbidden. Auto-borrow
-arguments at a call site live until the last use of the call's result, so returned
-borrows keep the source borrowed as long as needed.
+arguments at a call site are retained through the local scope of a stored returned
+borrow, keeping the source borrowed for at least as long as required.
 
 ## 5. Scoped scratch regions
 

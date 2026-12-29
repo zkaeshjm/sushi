@@ -198,6 +198,10 @@ impl Checker<'_> {
             match &declaration.kind {
                 ast::DeclarationKind::Function(function) => {
                     let info = self.interface.functions.get(&function.name.name).cloned();
+                    if info.as_ref().is_some_and(|info| !info.generics.is_empty()) {
+                        // Generic templates are checked per concrete instance.
+                        continue;
+                    }
                     self.push_scope();
                     for (index, ast_parameter) in function.parameters.iter().enumerate() {
                         let ty = info
@@ -516,6 +520,65 @@ impl Checker<'_> {
                                 moved_ever: false,
                                 mutable,
                                 movable,
+                                region_depth: self.region_depth,
+                                imm_borrows: 0,
+                                mut_borrow: false,
+                                temp_imm: 0,
+                                temp_mut: false,
+                                moved_fields: BTreeSet::new(),
+                            },
+                        );
+                    }
+                    RepeatClause::ForEachMap {
+                        key,
+                        changing_value,
+                        value,
+                        moving,
+                        collection,
+                    } => {
+                        if *moving {
+                            self.move_expr(collection);
+                        } else if *changing_value {
+                            self.borrow_mut_expr(collection, true);
+                        } else {
+                            self.borrow_imm_expr(collection, true);
+                        }
+                        let key_ty = self
+                            .typed
+                            .binding_types
+                            .get(&key.id)
+                            .cloned()
+                            .unwrap_or(Type::Error);
+                        let value_ty = self
+                            .typed
+                            .binding_types
+                            .get(&value.id)
+                            .cloned()
+                            .unwrap_or(Type::Error);
+                        self.insert_local(
+                            &key.name,
+                            OwnLocal {
+                                ty: key_ty,
+                                initialized: true,
+                                moved_ever: false,
+                                mutable: false,
+                                movable: false,
+                                region_depth: self.region_depth,
+                                imm_borrows: 0,
+                                mut_borrow: false,
+                                temp_imm: 0,
+                                temp_mut: false,
+                                moved_fields: BTreeSet::new(),
+                            },
+                        );
+                        self.insert_local(
+                            &value.name,
+                            OwnLocal {
+                                ty: value_ty,
+                                initialized: true,
+                                moved_ever: false,
+                                mutable: *changing_value,
+                                movable: *moving && !*changing_value,
                                 region_depth: self.region_depth,
                                 imm_borrows: 0,
                                 mut_borrow: false,
@@ -1215,12 +1278,22 @@ impl Checker<'_> {
         self.clear_temp_borrows();
         let call = self.typed.calls.get(&call_expr.id).cloned();
         match call {
-            Some(ResolvedCall::Function { canonical, .. }) => {
+            Some(ResolvedCall::Function {
+                canonical,
+                type_arguments,
+            }) => {
                 let info = self.find_function(&canonical);
                 if let Some(info) = info {
+                    let substitutions: Vec<(String, Type)> = info
+                        .generics
+                        .iter()
+                        .map(|generic| generic.name.clone())
+                        .zip(type_arguments.iter().cloned())
+                        .collect();
                     for (index, argument) in arguments.iter().enumerate() {
                         if let Some(parameter) = info.parameters.get(index) {
-                            match &parameter.ty {
+                            let ty = parameter.ty.substitute(&substitutions);
+                            match &ty {
                                 Type::Borrowed(_) => {
                                     self.borrow_imm_expr(&argument.value, false);
                                 }
@@ -1627,6 +1700,16 @@ impl Checker<'_> {
                             bound.insert(variable.name.clone());
                             self.collect_bound_expr(collection, bound);
                         }
+                        RepeatClause::ForEachMap {
+                            key,
+                            value,
+                            collection,
+                            ..
+                        } => {
+                            bound.insert(key.name.clone());
+                            bound.insert(value.name.clone());
+                            self.collect_bound_expr(collection, bound);
+                        }
                         RepeatClause::While { condition } => {
                             self.collect_bound_expr(condition, bound)
                         }
@@ -1846,6 +1929,9 @@ impl Checker<'_> {
                             self.collect_referenced_expr(to, bound, seen, ordered);
                         }
                         RepeatClause::ForEach { collection, .. } => {
+                            self.collect_referenced_expr(collection, bound, seen, ordered);
+                        }
+                        RepeatClause::ForEachMap { collection, .. } => {
                             self.collect_referenced_expr(collection, bound, seen, ordered);
                         }
                         RepeatClause::While { condition } => {

@@ -1,13 +1,19 @@
 # Compiler architecture
 
-**Status:** Phases 2–3 core implemented plus Phase 4 native core and the algebraic-types
-milestone. The Rust workspace under `compiler/` contains `sushi-source`,
-`sushi-diagnostics`, `sushi-syntax`, `sushi-hir`, `sushi-types`, `sushi-ownership`,
-`sushi-ir`, `sushi-opt`, `sushi-lower`, `sushi-llvm`, `sushi-runtime` and
-`sushi-driver`: source manager, diagnostics, lexer/parser/debug printer, HIR/name
-resolution, type checking, CFG ownership/borrow analysis, SIR with structural/
-ownership/variant verification, lowering, optimizer, textual LLVM 18 backend, runtime
-subset and CLI. Collections/boxes/closures/imports and full Phase 4.5–8 remain plans.
+**Status:** Phases 2–3 core implemented plus Phase 4 native core and Milestones
+15–17 (algebraic types, typed shared-payload layout, boxes/recursive types, heap
+provenance, generic monomorphization). The Rust workspace under `compiler/` contains
+`sushi-source`, `sushi-diagnostics`, `sushi-syntax`, `sushi-hir`, `sushi-types`,
+`sushi-ownership`, `sushi-mono`, `sushi-ir`, `sushi-opt`, `sushi-lower`,
+`sushi-llvm`, `sushi-runtime` and `sushi-driver`: source manager, diagnostics,
+lexer/parser/debug printer, HIR/name resolution, type checking, CFG ownership/borrow
+analysis, deterministic monomorphization, SIR with structural/ownership/variant/
+provenance verification, lowering, optimizer, textual LLVM 18 backend, runtime subset
+and CLI. M18 connects list operations and list iteration, and map construction,
+lookup, mutation and destruction, to existing typed SIR/LLVM/runtime groundwork.
+Immutable and changing-value map iteration also lower to typed SIR slot operations.
+Moving map iteration and broader ownership evidence remain incomplete; closures/imported
+bodies and the rest of Phase 4.5–8 remain plans.
 
 ## 1. Pipeline
 
@@ -30,8 +36,14 @@ type checker + inference ──► typed AST/HIR (types on every expression and 
 ownership + borrow checker ──► move/borrow/region facts, drop points, errors
    │
    ▼
-lowering ──► typed SSA IR (custom "SIR"): explicit drops, monomorphized functions,
-             checked arithmetic/indexing, closures, arena/shared/region operations
+monomorphization (sushi-mono) ──► sorted concrete MonoProgram instances,
+                                  bounds/arity validation, collision-free symbols,
+                                  expanding-recursion diagnostics
+   │
+   ▼
+lowering ──► typed SSA IR (custom "SIR"): concrete monomorphized functions, explicit
+             drops, checked arithmetic/indexing, boxes/choices, arena/shared/region
+             operations (planned)
    │
    ▼
 IR optimization passes ──► SIR opt (DCE, inlining, drop/refcount elaboration, escape
@@ -87,7 +99,8 @@ compiler/
     sushi-hir/                # resolved HIR, type representations, name resolution
     sushi-types/              # type checker, unifier, contract solving, exhaustiveness
     sushi-ownership/          # CFG, ownership, drop elaboration, borrow checker, regions
-    sushi-ir/                 # SIR definitions, verifier, builder
+    sushi-mono/               # deterministic concrete generic monomorphization
+    sushi-ir/                 # SIR definitions, verifier, builder, DataLayout, box liveness
     sushi-opt/                # optimization passes over SIR
     sushi-llvm/               # LLVM lowering and target/ABI handling (feature-gated)
     sushi-driver/             # CLI, pipeline orchestration, incremental caches
@@ -99,7 +112,7 @@ compiler/
 Dependency direction is strictly acyclic:
 
 ```
-source → syntax → hir → types → ownership → ir → opt → llvm → driver
+source → syntax → hir → types → mono → ownership(per-instance) → ir → opt → llvm → driver
                      ↘ diagnostics (depended on by all, depends only on source/span)
 ```
 
@@ -181,9 +194,10 @@ Runs after type checking and lowering to a CFG per function.
    fields).
 3. **Borrow checking:** constraints generated from every borrow creation, use of a
    borrowed place, pass to borrowed parameters, returned borrows, and loop backedges.
-   A location-insensitive-to-NLL liveness step computes borrow regions; conflict check
-   reports overlaps of incompatible borrows at the use point. Changing borrows are
-   tracked as exclusive; shared borrows allow aliasing only for reads.
+   CFG dataflow checks overlapping incompatible borrows; stored borrowed results are
+   currently retained through their local scope rather than released at last use.
+   Changing borrows are tracked as exclusive; shared borrows allow aliasing only for
+   reads.
 4. **Drop elaboration:** produces a drop schedule per CFG edge; values moved out are
    marked; conditional moves use drop flags only when needed. For `Cleanup` types calls
    are ordered before field drops.
@@ -204,10 +218,12 @@ SIR is a custom, typed, SSA-based CFG IR, deliberately independent of LLVM:
 - **Types:** primitive ints/floats/bool, unit, aggregates (structs/choices with known
   layout), pointers/references with provenance-like kinds (`Owned`, `Borrowed`,
   `Changing`, `SharedHandle`, `Box`, `FunctionValue`, `RawPtr`), arrays, and opaque
-  runtime handles.
+  runtime handles. Concrete SIR functions/instructions may not contain unresolved
+  generic parameters; layout templates may declare parameters only for their own
+  parameter lists.
 - **Functions:** monomorphized concrete functions; generic functions stay as templates
-  until instantiation; each function has blocks, params, locals (address-taken), and
-  instructions:
+  until `sushi-mono` produces concrete `MonoProgram` instances; each function has
+  blocks, params, locals (address-taken), and instructions:
   - arithmetic/bitwise/comparison with explicit wrapping/checked/trapping variants
   - memory: `load`, `store`, `alloca`, `borrow`, `end_borrow` (debug-only), `move`
   - aggregates: `make_struct`, `extract_field`, `make_choice`, `switch_choice`
@@ -288,9 +304,10 @@ library into produced executables. Components:
   generation wrap; checked get/with/remove; drop-all on arena destruction.
 - **Strings/text:** UTF-8 owned text (pointer, length, capacity), checked indexing
   helpers, concatenation, Unicode scalar iteration helpers.
-- **Collections:** list vector, hash map (open addressing, deterministic default hasher
-  unless randomized by std policy), equality/hash provided by contracts or compiler
-  intrinsics for primitives.
+- **Collections:** the runtime has an allocator-backed list vector and open-addressed
+  map storage with callback-based hashing, equality and destruction. Source lowering
+  currently exposes only a subset; see the M18 status entry for implemented native
+  operations and remaining gaps.
 - **I/O and OS:** filesystem, networking, threads, locks, channels wrapping OS APIs
   (POSIX first; Windows later) with errors mapped to `Problem`.
 - **Platform layer:** `runtime/src/platform/` abstraction for allocation, threads,

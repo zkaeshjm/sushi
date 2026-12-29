@@ -18,6 +18,7 @@ dependencies = [
  "sushi-ir",
  "sushi-llvm",
  "sushi-lower",
+ "sushi-mono",
  "sushi-opt",
  "sushi-ownership",
  "sushi-runtime",
@@ -58,6 +59,18 @@ version = "0.1.0"
 dependencies = [
  "sushi-hir",
  "sushi-ir",
+ "sushi-mono",
+ "sushi-syntax",
+ "sushi-types",
+]
+
+[[package]]
+name = "sushi-mono"
+version = "0.1.0"
+dependencies = [
+ "sushi-diagnostics",
+ "sushi-hir",
+ "sushi-source",
  "sushi-syntax",
  "sushi-types",
 ]

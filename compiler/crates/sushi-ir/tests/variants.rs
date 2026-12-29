@@ -11,6 +11,7 @@ fn module(builder: FunctionBuilder) -> Module {
         functions: vec![builder.finish()],
         structs: BTreeMap::new(),
         enums: BTreeMap::new(),
+        struct_generics: BTreeMap::new(),
     }
 }
 
@@ -391,5 +392,288 @@ fn box_liveness_accepts_nested_boxes_and_early_returns() {
     builder.emit(Instruction::FreeBox { value: inner_copy });
     builder.terminate(Terminator::Return(None));
     let verification = verify_module(&module(builder));
+    assert!(verification.is_ok(), "{:?}", verification.errors);
+}
+
+fn module_of(functions: Vec<sushi_ir::Function>) -> Module {
+    Module {
+        functions,
+        structs: BTreeMap::new(),
+        enums: BTreeMap::new(),
+        struct_generics: BTreeMap::new(),
+    }
+}
+
+fn alloca_box_slot(builder: &mut FunctionBuilder) -> ValueId {
+    let slot = builder.fresh_value();
+    builder.emit(Instruction::Alloca {
+        dest: slot,
+        ty: Type::Boxed(Box::new(Type::WholeNumber)),
+    });
+    slot
+}
+
+fn boxed_whole() -> Type {
+    Type::Boxed(Box::new(Type::WholeNumber))
+}
+
+#[test]
+fn provenance_tracks_aliases_through_memory_slots() {
+    let mut builder = FunctionBuilder::new("memory_alias", Type::Nothing);
+    let boxed = alloc_box(&mut builder, Type::WholeNumber);
+    let slot = alloca_box_slot(&mut builder);
+    builder.emit(Instruction::Reinitialize {
+        pointer: slot,
+        value: boxed,
+    });
+    let alias = builder.fresh_value();
+    builder.emit(Instruction::Load {
+        dest: alias,
+        pointer: slot,
+    });
+    builder.emit(Instruction::FreeBox { value: alias });
+    let loaded = builder.fresh_value();
+    builder.emit(Instruction::Load {
+        dest: loaded,
+        pointer: boxed,
+    });
+    builder.terminate(Terminator::Return(None));
+    let joined = errors(&module_of(vec![builder.finish()]));
+    assert!(joined.contains("use after box destruction"), "{joined}");
+}
+
+#[test]
+fn reinitializing_a_slot_creates_distinct_identities() {
+    let mut builder = FunctionBuilder::new("reinit", Type::Nothing);
+    let first = alloc_box(&mut builder, Type::WholeNumber);
+    let second = alloc_box(&mut builder, Type::WholeNumber);
+    let slot = alloca_box_slot(&mut builder);
+    builder.emit(Instruction::Reinitialize {
+        pointer: slot,
+        value: first,
+    });
+    builder.emit(Instruction::Reinitialize {
+        pointer: slot,
+        value: second,
+    });
+    let loaded = builder.fresh_value();
+    builder.emit(Instruction::Load {
+        dest: loaded,
+        pointer: slot,
+    });
+    // The slot now holds exactly `second`; freeing it leaves `first` untouched.
+    builder.emit(Instruction::FreeBox { value: loaded });
+    let use_first = builder.fresh_value();
+    builder.emit(Instruction::Load {
+        dest: use_first,
+        pointer: first,
+    });
+    builder.emit(Instruction::FreeBox { value: first });
+    builder.terminate(Terminator::Return(None));
+    let verification = verify_module(&module_of(vec![builder.finish()]));
+    assert!(verification.is_ok(), "{:?}", verification.errors);
+}
+
+#[test]
+fn branch_merged_slot_contents_invalidate_every_possible_identity() {
+    let mut builder = FunctionBuilder::new("branch_slot", Type::Nothing);
+    let first = alloc_box(&mut builder, Type::WholeNumber);
+    let second = alloc_box(&mut builder, Type::WholeNumber);
+    let slot = alloca_box_slot(&mut builder);
+    let cond = builder.const_truth(true);
+    let then_block = builder.create_block("then");
+    let else_block = builder.create_block("else");
+    let join = builder.create_block("join");
+    builder.terminate(Terminator::Branch {
+        condition: cond,
+        then_block,
+        else_block,
+    });
+    builder.select_block(then_block);
+    builder.emit(Instruction::Store {
+        pointer: slot,
+        value: first,
+    });
+    builder.terminate(Terminator::Jump(join));
+    builder.select_block(else_block);
+    builder.emit(Instruction::Store {
+        pointer: slot,
+        value: second,
+    });
+    builder.terminate(Terminator::Jump(join));
+    builder.select_block(join);
+    let loaded = builder.fresh_value();
+    builder.emit(Instruction::Load {
+        dest: loaded,
+        pointer: slot,
+    });
+    builder.emit(Instruction::FreeBox { value: loaded });
+    let use_first = builder.fresh_value();
+    builder.emit(Instruction::Load {
+        dest: use_first,
+        pointer: first,
+    });
+    builder.terminate(Terminator::Return(None));
+    let joined = errors(&module_of(vec![builder.finish()]));
+    assert!(joined.contains("use after box destruction"), "{joined}");
+}
+
+fn consume_fn() -> sushi_ir::Function {
+    let mut builder = FunctionBuilder::new("consume", Type::Nothing);
+    let param = builder.parameter(boxed_whole());
+    builder.emit(Instruction::FreeBox { value: param });
+    builder.terminate(Terminator::Return(None));
+    builder.finish()
+}
+
+#[test]
+fn owned_call_argument_is_consumed() {
+    let mut builder = FunctionBuilder::new("call_owned", Type::Nothing);
+    let boxed = alloc_box(&mut builder, Type::WholeNumber);
+    builder.emit(Instruction::Call {
+        dest: None,
+        callee: "consume".to_owned(),
+        arguments: vec![boxed],
+        result: Type::Nothing,
+    });
+    let loaded = builder.fresh_value();
+    builder.emit(Instruction::Load {
+        dest: loaded,
+        pointer: boxed,
+    });
+    builder.terminate(Terminator::Return(None));
+    let joined = errors(&module_of(vec![builder.finish(), consume_fn()]));
+    assert!(
+        joined.contains("use of moved box") || joined.contains("use after box destruction"),
+        "{joined}"
+    );
+}
+
+#[test]
+fn owned_call_argument_without_later_use_is_valid() {
+    let mut builder = FunctionBuilder::new("call_owned_ok", Type::Nothing);
+    let boxed = alloc_box(&mut builder, Type::WholeNumber);
+    builder.emit(Instruction::Call {
+        dest: None,
+        callee: "consume".to_owned(),
+        arguments: vec![boxed],
+        result: Type::Nothing,
+    });
+    builder.terminate(Terminator::Return(None));
+    let verification = verify_module(&module_of(vec![builder.finish(), consume_fn()]));
+    assert!(verification.is_ok(), "{:?}", verification.errors);
+}
+
+#[test]
+fn external_call_with_box_argument_is_conservative() {
+    let mut builder = FunctionBuilder::new("external_call", Type::Nothing);
+    let boxed = alloc_box(&mut builder, Type::WholeNumber);
+    builder.emit(Instruction::Call {
+        dest: None,
+        callee: "external_mystery".to_owned(),
+        arguments: vec![boxed],
+        result: Type::Nothing,
+    });
+    let loaded = builder.fresh_value();
+    builder.emit(Instruction::Load {
+        dest: loaded,
+        pointer: boxed,
+    });
+    builder.terminate(Terminator::Return(None));
+    let joined = errors(&module_of(vec![builder.finish()]));
+    assert!(
+        joined.contains("possibly invalid use after box destruction"),
+        "{joined}"
+    );
+}
+
+fn returns_box_fn() -> sushi_ir::Function {
+    let mut builder = FunctionBuilder::new("make_box", boxed_whole());
+    let boxed = alloc_box(&mut builder, Type::WholeNumber);
+    builder.terminate(Terminator::Return(Some(boxed)));
+    builder.finish()
+}
+
+#[test]
+fn returned_owned_box_is_live_in_the_caller() {
+    let mut builder = FunctionBuilder::new("return_owned", Type::Nothing);
+    let returned = builder.fresh_value();
+    builder.emit(Instruction::Call {
+        dest: Some(returned),
+        callee: "make_box".to_owned(),
+        arguments: Vec::new(),
+        result: boxed_whole(),
+    });
+    let loaded = builder.fresh_value();
+    builder.emit(Instruction::Load {
+        dest: loaded,
+        pointer: returned,
+    });
+    builder.emit(Instruction::FreeBox { value: returned });
+    builder.terminate(Terminator::Return(None));
+    let verification = verify_module(&module_of(vec![builder.finish(), returns_box_fn()]));
+    assert!(verification.is_ok(), "{:?}", verification.errors);
+}
+
+fn borrowed_box_param_fn() -> sushi_ir::Function {
+    let mut builder = FunctionBuilder::new("observe", Type::Nothing);
+    let param = builder.parameter(Type::Borrowed(Box::new(boxed_whole())));
+    builder.emit(Instruction::FreeBox { value: param });
+    builder.terminate(Terminator::Return(None));
+    builder.finish()
+}
+
+#[test]
+fn borrowed_box_parameter_freed_inside_callee_is_rejected() {
+    let joined = errors(&module_of(vec![borrowed_box_param_fn()]));
+    assert!(
+        joined.contains("freeing borrowed box parameter"),
+        "{joined}"
+    );
+}
+
+fn owned_box_param_fn() -> sushi_ir::Function {
+    let mut builder = FunctionBuilder::new("owned_param", Type::Nothing);
+    let param = builder.parameter(boxed_whole());
+    builder.emit(Instruction::FreeBox { value: param });
+    builder.terminate(Terminator::Return(None));
+    builder.finish()
+}
+
+#[test]
+fn owned_box_parameter_freed_inside_callee_is_valid() {
+    let verification = verify_module(&module_of(vec![owned_box_param_fn()]));
+    assert!(verification.is_ok(), "{:?}", verification.errors);
+}
+
+#[test]
+fn multiple_allocation_sites_stored_then_reinitialized_are_distinct() {
+    let mut builder = FunctionBuilder::new("two_sites", Type::Nothing);
+    let first = alloc_box(&mut builder, Type::WholeNumber);
+    let second = alloc_box(&mut builder, Type::WholeNumber);
+    let slot = alloca_box_slot(&mut builder);
+    builder.emit(Instruction::Reinitialize {
+        pointer: slot,
+        value: first,
+    });
+    builder.emit(Instruction::Reinitialize {
+        pointer: slot,
+        value: second,
+    });
+    // The slot holds the second site; the first site is a distinct allocation.
+    let loaded = builder.fresh_value();
+    builder.emit(Instruction::Load {
+        dest: loaded,
+        pointer: slot,
+    });
+    builder.emit(Instruction::FreeBox { value: loaded });
+    let use_first = builder.fresh_value();
+    builder.emit(Instruction::Load {
+        dest: use_first,
+        pointer: first,
+    });
+    builder.emit(Instruction::FreeBox { value: first });
+    builder.terminate(Terminator::Return(None));
+    let verification = verify_module(&module_of(vec![builder.finish()]));
     assert!(verification.is_ok(), "{:?}", verification.errors);
 }

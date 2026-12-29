@@ -208,21 +208,39 @@ Checked variants are standard-library functions returning `option of T`.
 - Generic functions, structures, choices and contracts use type parameters in their
   signatures/fields/cases. Type parameters are in scope throughout the declaration body.
 - A generic function's type parameters must be inferable from arguments and/or the
-  expected return type; otherwise a call without enough context is an ambiguity error.
+  expected return type; otherwise a call without enough context is an ambiguity error
+  (`E0306`).
 
-### 6.2 Instantiation
+### 6.2 Instantiation and monomorphization
 
 - At a call/construction, fresh type variables replace the declaration's parameters.
   Parameter checking and the expected return type generate equalities; first-order
   unification computes a substitution. Occurs-check fails with an "infinite type"
-  error. Unresolved variables are errors.
+  error. Unresolved type variables are errors (`E0306`). There is no explicit
+  call-site type-argument syntax in v0.1; type arguments are determined by arguments
+  and expected-type context.
 - Before the body is checked for a concrete instantiation, each bound is verified: the
-  type argument must implement every bound contract. Monomorphization happens after
-  type checking; code generation is per concrete instance (identical instances
-  deduplicated).
-- Generic choices' cases are constructed with type arguments inferred from fields and
-  expected type; `none` and `[]` without context are ambiguous errors.
-- `new_list()` and `new_map()` are prelude generic functions returning
+  type argument must implement every bound contract (`E0305`). Monomorphization is a
+  dedicated phase after type checking and before IR lowering. Only concrete type
+  arguments are permitted; a type parameter, `Self`, inference variable or error type
+  must never reach SIR or LLVM (`E0318` for malformed/wrong-arity instantiations or a
+  missing native generic body). Code generation is per concrete instance, with
+  identical `(function, concrete type arguments)` instances deduplicated and emitted
+  deterministically.
+- Generic recursion must converge on concrete type arguments. Expansion beyond the
+  implementation's bounded nesting/instance limits is rejected with `E0319` and an
+  instantiation-chain diagnostic; it is never silently truncated or lowered with a
+  residual type parameter.
+- Generic structures and choices keep parameterised layout templates; every concrete
+  `Type::Named` instantiation is checked for exact arity and bounds. Generic choices'
+  cases are constructed with type arguments inferred from fields and the expected type.
+  A payload-free case value (for example `Tree.leaf`) uses the expected type to infer
+  the choice's type arguments; `none`, `[]` and payload-free generic cases without
+  context are ambiguity errors (`E0306`).
+- Ownership, move and borrow rules are checked for each concrete generic function
+  instance using its substituted concrete types, so Copy versus non-Copy behavior is
+  enforced per instantiation.
+- `new_list()` and `new_list(capacity)` and `new_map()` are prelude generic functions returning
   `list of T`/`map from K to V` whose type variables must be determined by the
   expected type (e.g. annotation or argument position).
 
@@ -354,6 +372,15 @@ Checked variants are standard-library functions returning `option of T`.
   - neither: borrows `e` immutably for the whole loop; `x` is bound as `borrowed T`
     for non-Copy T and as a Copy value for Copy T (a copy for reading). The collection
     cannot be mutated/moved while the loop is running.
+- `repeat for each key k and [changing] value v in e`: `e` must be `map from K to V`.
+  `k` is immutable (a Copy copy for Copy K, otherwise a borrowed view); `v` is a
+  Copy copy or borrowed view unless `changing value` is written, in which case it is
+  an exclusive `changing V` view. The map remains borrowed for the full loop, so
+  insertion, removal, replacement of entries or moving/dropping the map is forbidden
+  in the body. Map iteration order is unspecified and can change after structural
+  mutation. With `moving`, the map is consumed and each occupied key/value pair is
+  transferred into owned loop bindings; unvisited entries are destroyed on early
+  exit. Hash-table iteration order is unspecified.
 - `repeat while e`: `e` must be `truth`; evaluated before each iteration.
 - `stop repeating`: exits the nearest enclosing loop. `continue repeating`: starts the
   next iteration of the nearest enclosing loop. Both are errors outside a loop.

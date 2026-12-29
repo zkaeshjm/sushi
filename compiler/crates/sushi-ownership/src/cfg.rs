@@ -144,6 +144,11 @@ pub(crate) fn analyze(
         match &declaration.kind {
             ast::DeclarationKind::Function(function) => {
                 if let Some(info) = interface.functions.get(&function.name.name) {
+                    if !info.generics.is_empty() {
+                        // Generic templates are checked per concrete instance
+                        // through `check_ownership_instance`.
+                        continue;
+                    }
                     analyzer.analyze_function(
                         Some(function.name.span),
                         &info.parameters,
@@ -688,7 +693,7 @@ impl<'a> Analyzer<'a> {
                             .cloned()
                             .unwrap_or(Type::Error)
                     });
-                if matches!(ty, Type::Borrowed(_)) {
+                if type_contains_borrow(&ty) && !matches!(ty, Type::Changing(_)) {
                     let place = self.resolve_place_expr(&remember.value);
                     if let Some(place) = place {
                         let id = self.new_borrow();
@@ -715,12 +720,7 @@ impl<'a> Analyzer<'a> {
                         }
                         self.view_borrows.insert(local, vec![id]);
                     } else {
-                        let mut kept = Vec::new();
-                        if let ExpressionKind::Call { callee, arguments } = &remember.value.kind {
-                            kept = self.visit_call(&remember.value, callee, arguments);
-                        } else {
-                            self.visit_expr(&remember.value, PlaceMode::Read, false);
-                        }
+                        let kept = self.visit_borrow_result(&remember.value);
                         let local = self.declare_local(
                             &remember.name.name,
                             self.strip_views(&ty),
@@ -762,12 +762,7 @@ impl<'a> Analyzer<'a> {
                         }
                         self.view_borrows.insert(local, vec![id]);
                     } else {
-                        let mut kept = Vec::new();
-                        if let ExpressionKind::Call { callee, arguments } = &remember.value.kind {
-                            kept = self.visit_call(&remember.value, callee, arguments);
-                        } else {
-                            self.visit_expr(&remember.value, PlaceMode::Read, false);
-                        }
+                        let kept = self.visit_borrow_result(&remember.value);
                         let local = self.declare_local(
                             &remember.name.name,
                             self.strip_views(&ty),
@@ -832,16 +827,15 @@ impl<'a> Analyzer<'a> {
                 let returns_borrow = type_contains_borrow(&self.current_result);
                 if let Some(expression) = expression {
                     if returns_borrow {
-                        if let Some(place) = self.resolve_place_expr(expression) {
-                            if !self.borrow_escape_valid(place.key.local) {
-                                self.error(
-                                    codes::INVALID_BORROW_ESCAPE,
-                                    "returned reference does not live long enough (it borrows a local value)"
-                                        .to_owned(),
-                                    expression.span,
-                                    "returned borrow outlives its source",
-                                );
-                            }
+                        let source = self.borrow_source_local(expression);
+                        if source.is_none_or(|local| !self.borrow_escape_valid(local)) {
+                            self.error(
+                                codes::INVALID_BORROW_ESCAPE,
+                                "returned reference does not live long enough (it must borrow from a borrowed parameter or view)"
+                                    .to_owned(),
+                                expression.span,
+                                "returned borrow outlives its source",
+                            );
                         }
                         self.visit_expr(expression, PlaceMode::Read, false);
                     } else {
@@ -1031,6 +1025,128 @@ impl<'a> Analyzer<'a> {
                     );
                     if view {
                         if let Some(info) = self.locals.get_mut(&variable_local) {
+                            info.borrow_origin = collection_root;
+                        }
+                    }
+                    let falls = self.lower_statements_no_scope(&repeat.body);
+                    self.pop_scope_drop();
+                    self.loops.pop();
+                    if falls {
+                        self.terminate(Term::Goto(condition_block));
+                    }
+                    self.select(exit_block);
+                    if let Some(id) = borrow_id {
+                        self.emit(Event::EndBorrow { id });
+                    }
+                    true
+                }
+                RepeatClause::ForEachMap {
+                    key,
+                    changing_value,
+                    value,
+                    moving,
+                    collection,
+                } => {
+                    let mut borrow_id = None;
+                    if *moving {
+                        self.visit_expr(collection, PlaceMode::Move, false);
+                    } else if let Some(place) = self.resolve_place_expr(collection) {
+                        let id = self.new_borrow();
+                        let span = collection.span;
+                        self.emit(Event::Borrow {
+                            id,
+                            place: place.key.clone(),
+                            mutable: *changing_value,
+                            span,
+                        });
+                        borrow_id = Some(id);
+                    } else {
+                        self.visit_expr(collection, PlaceMode::Read, false);
+                    }
+                    let collection_ty = self
+                        .typed
+                        .type_of(collection.id)
+                        .cloned()
+                        .unwrap_or(Type::Error);
+                    let (key_element, value_element) = match self.strip_views(&collection_ty) {
+                        Type::Map(key_ty, value_ty) => (*key_ty, *value_ty),
+                        _ => (Type::Error, Type::Error),
+                    };
+                    let key_ty = self
+                        .typed
+                        .binding_types
+                        .get(&key.id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if *moving || self.is_copy(&key_element) {
+                                key_element.clone()
+                            } else {
+                                Type::Borrowed(Box::new(key_element.clone()))
+                            }
+                        });
+                    let value_ty = self
+                        .typed
+                        .binding_types
+                        .get(&value.id)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if *changing_value {
+                                Type::Changing(Box::new(value_element.clone()))
+                            } else if *moving || self.is_copy(&value_element) {
+                                value_element.clone()
+                            } else {
+                                Type::Borrowed(Box::new(value_element.clone()))
+                            }
+                        });
+                    let condition_block = self.new_block();
+                    let body_block = self.new_block();
+                    let exit_block = self.new_block();
+                    self.terminate(Term::Goto(condition_block));
+                    self.select(condition_block);
+                    self.terminate(Term::Branch {
+                        then_block: body_block,
+                        else_block: exit_block,
+                    });
+                    self.select(body_block);
+                    let depth = self.scopes.len();
+                    self.loops.push(LoopCtx {
+                        break_block: exit_block,
+                        continue_block: condition_block,
+                        scope_depth: depth,
+                    });
+                    self.push_scope();
+                    let collection_root = self
+                        .resolve_place_expr(collection)
+                        .map(|place| place.key.local);
+                    let key_view = matches!(key_ty, Type::Borrowed(_) | Type::Changing(_));
+                    let key_local = self.declare_local(
+                        &key.name,
+                        self.strip_views(&key_ty),
+                        false,
+                        !key_view,
+                        key_view,
+                        Some(key.id),
+                        key.span,
+                        true,
+                    );
+                    if key_view {
+                        if let Some(info) = self.locals.get_mut(&key_local) {
+                            info.borrow_origin = collection_root;
+                        }
+                    }
+                    let value_view = matches!(value_ty, Type::Borrowed(_) | Type::Changing(_));
+                    let value_local = self.declare_local(
+                        &value.name,
+                        self.strip_views(&value_ty),
+                        *changing_value,
+                        !value_view,
+                        value_view,
+                        Some(value.id),
+                        value.span,
+                        true,
+                    );
+                    if value_view {
+                        if let Some(info) = self.locals.get_mut(&value_local) {
                             info.borrow_origin = collection_root;
                         }
                     }
@@ -1563,14 +1679,29 @@ impl<'a> Analyzer<'a> {
         let call = self.typed.calls.get(&expression.id).cloned();
         let mut temp_borrows = Vec::new();
         match call {
-            Some(ResolvedCall::Function { canonical, .. }) => {
+            Some(ResolvedCall::Function {
+                canonical,
+                type_arguments,
+            }) => {
                 let info = self.find_function(&canonical);
+                let parameter_types: Vec<Type> = info
+                    .as_ref()
+                    .map(|info| {
+                        let substitutions: Vec<(String, Type)> = info
+                            .generics
+                            .iter()
+                            .map(|generic| generic.name.clone())
+                            .zip(type_arguments.iter().cloned())
+                            .collect();
+                        info.parameters
+                            .iter()
+                            .map(|parameter| parameter.ty.substitute(&substitutions))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 for (index, argument) in arguments.iter().enumerate() {
-                    let ty = info
-                        .as_ref()
-                        .and_then(|info| info.parameters.get(index))
-                        .map(|parameter| parameter.ty.clone());
-                    self.visit_argument(&argument.value, ty.as_ref(), &mut temp_borrows);
+                    let ty = parameter_types.get(index);
+                    self.visit_argument(&argument.value, ty, &mut temp_borrows);
                 }
             }
             Some(ResolvedCall::Method { name, receiver }) => {
@@ -1640,6 +1771,22 @@ impl<'a> Analyzer<'a> {
             }
         }
         temp_borrows
+    }
+
+    fn visit_borrow_result(&mut self, expression: &Expression) -> Vec<u32> {
+        match &expression.kind {
+            ExpressionKind::Call { callee, arguments } => {
+                self.visit_call(expression, callee, arguments)
+            }
+            ExpressionKind::Some(inner)
+            | ExpressionKind::Success(inner)
+            | ExpressionKind::Failure(inner)
+            | ExpressionKind::Parenthesized(inner) => self.visit_borrow_result(inner),
+            _ => {
+                self.visit_expr(expression, PlaceMode::Read, false);
+                Vec::new()
+            }
+        }
     }
 
     fn visit_argument(
@@ -2173,6 +2320,88 @@ impl<'a> Analyzer<'a> {
         false
     }
 
+    fn borrow_source_local(&mut self, expression: &Expression) -> Option<LocalId> {
+        if let Some(place) = self.resolve_place_expr(expression) {
+            return Some(place.key.local);
+        }
+        match &expression.kind {
+            ExpressionKind::Some(inner)
+            | ExpressionKind::Success(inner)
+            | ExpressionKind::Failure(inner)
+            | ExpressionKind::Parenthesized(inner) => self.borrow_source_local(inner),
+            ExpressionKind::Field { receiver, .. } | ExpressionKind::Index { receiver, .. } => {
+                self.borrow_source_local(receiver)
+            }
+            ExpressionKind::Call { callee, arguments } => {
+                let call = self.typed.calls.get(&expression.id).cloned()?;
+                match call {
+                    ResolvedCall::Method { name, receiver } => {
+                        if let ExpressionKind::Field {
+                            receiver: receiver_expr,
+                            ..
+                        } = &callee.kind
+                        {
+                            if matches!(
+                                self.method_receiver_mode(&receiver, &name),
+                                ReceiverKind::Borrowed | ReceiverKind::Changing
+                            ) {
+                                return self.borrow_source_local(receiver_expr);
+                            }
+                            let parameter_types = self.method_parameter_types(&receiver, &name);
+                            for (argument, parameter) in arguments.iter().zip(parameter_types) {
+                                if type_contains_borrow(&parameter) {
+                                    if let Some(local) = self.borrow_source_local(&argument.value) {
+                                        return Some(local);
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    }
+                    ResolvedCall::Function {
+                        canonical,
+                        type_arguments,
+                    } => {
+                        let info = self.find_function(&canonical)?;
+                        let substitutions: Vec<(String, Type)> = info
+                            .generics
+                            .iter()
+                            .map(|generic| generic.name.clone())
+                            .zip(type_arguments)
+                            .collect();
+                        for (argument, parameter) in arguments.iter().zip(&info.parameters) {
+                            if type_contains_borrow(&parameter.ty.substitute(&substitutions)) {
+                                if let Some(local) = self.borrow_source_local(&argument.value) {
+                                    return Some(local);
+                                }
+                            }
+                        }
+                        None
+                    }
+                    ResolvedCall::FunctionValue => {
+                        let Type::Function { parameters, .. } =
+                            self.typed.type_of(callee.id)?.clone()
+                        else {
+                            return None;
+                        };
+                        for (argument, parameter) in arguments.iter().zip(parameters) {
+                            if type_contains_borrow(&parameter) {
+                                if let Some(local) = self.borrow_source_local(&argument.value) {
+                                    return Some(local);
+                                }
+                            }
+                        }
+                        None
+                    }
+                    ResolvedCall::Builtin { .. }
+                    | ResolvedCall::Structure { .. }
+                    | ResolvedCall::ChoiceCase { .. } => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn affected_leaves(
         &self,
         local_id: LocalId,
@@ -2339,6 +2568,16 @@ fn collect_bound_block_public(block: &Block, bound: &mut BTreeSet<String>) {
                         ..
                     } => {
                         bound.insert(variable.name.clone());
+                        collect_bound_expr_public(collection, bound);
+                    }
+                    RepeatClause::ForEachMap {
+                        key,
+                        value,
+                        collection,
+                        ..
+                    } => {
+                        bound.insert(key.name.clone());
+                        bound.insert(value.name.clone());
                         collect_bound_expr_public(collection, bound);
                     }
                     RepeatClause::While { condition } => {
@@ -2515,6 +2754,9 @@ fn collect_refs_block(
                     RepeatClause::ForEach { collection, .. } => {
                         collect_refs_expr(collection, bound, seen, out);
                     }
+                    RepeatClause::ForEachMap { collection, .. } => {
+                        collect_refs_expr(collection, bound, seen, out);
+                    }
                     RepeatClause::While { condition } => {
                         collect_refs_expr(condition, bound, seen, out)
                     }
@@ -2552,10 +2794,26 @@ fn collect_refs_block(
 fn type_contains_borrow(ty: &Type) -> bool {
     match ty {
         Type::Borrowed(_) | Type::Changing(_) => true,
-        Type::Option(inner) => type_contains_borrow(inner),
-        Type::Result(success, failure) => {
-            type_contains_borrow(success) || type_contains_borrow(failure)
+        Type::List(inner)
+        | Type::Boxed(inner)
+        | Type::Option(inner)
+        | Type::Array(inner, _)
+        | Type::Shared(inner)
+        | Type::RawPointer(inner)
+        | Type::Arena(inner)
+        | Type::Handle(inner)
+        | Type::Lock(inner)
+        | Type::ChannelSender(inner)
+        | Type::ChannelReceiver(inner)
+        | Type::ChannelPair(inner)
+        | Type::ThreadHandle(inner) => type_contains_borrow(inner),
+        Type::Map(key, value) | Type::Result(key, value) => {
+            type_contains_borrow(key) || type_contains_borrow(value)
         }
+        Type::Function { parameters, result } => {
+            parameters.iter().any(type_contains_borrow) || type_contains_borrow(result)
+        }
+        Type::Named { arguments, .. } => arguments.iter().any(type_contains_borrow),
         _ => false,
     }
 }

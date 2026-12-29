@@ -105,6 +105,10 @@ pub mod codes {
     pub const INVALID_MOVE: DiagnosticCode = DiagnosticCode::new("E0316");
     /// An expression in a constant/array-length position was not constant or valid.
     pub const INVALID_CONSTANT: DiagnosticCode = DiagnosticCode::new("E0317");
+    /// A concrete generic instantiation was ill-formed or unavailable natively.
+    pub const INVALID_INSTANTIATION: DiagnosticCode = DiagnosticCode::new("E0318");
+    /// A generic instantiation chain expanded without converging.
+    pub const EXPANDING_INSTANTIATION: DiagnosticCode = DiagnosticCode::new("E0319");
 
     /// A place was used after its value was moved.
     pub const USE_AFTER_MOVE: DiagnosticCode = DiagnosticCode::new("E0400");

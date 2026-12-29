@@ -1,0 +1,42 @@
+define structure Pair of First, Second
+    first is First
+    second is Second
+end
+
+define choice Maybe of T
+    case empty
+    case full with value as T
+end
+
+define identity of T with value as T giving T
+    give back value
+end
+
+define swap_pair of A, B with pair as Pair of A, B giving Pair of B, A
+    give back Pair(first = pair.second, second = pair.first)
+end
+
+define wrap of T with value as T giving Maybe of T
+    give back Maybe.full(value)
+end
+
+define unwrap_or of T with fallback as T and value as borrowed Maybe of T giving T
+    inspect value
+    case Maybe.empty
+        give back fallback
+    case Maybe.full(inner)
+        give back inner
+    end
+end
+
+define main giving nothing
+    remember acc as whole number = 0
+    repeat for each i from 0 to 2999999
+        remember pair = Pair(first = i, second = i plus 1)
+        remember swapped = swap_pair(pair)
+        remember wrapped as Maybe of whole number = wrap(identity(swapped.first))
+        remember value = unwrap_or(0, wrapped)
+        set acc to acc plus value
+    end
+    show acc
+end

@@ -1,0 +1,36 @@
+define main giving nothing
+    remember values as map from whole number to whole number = new_map()
+    repeat for each i from 1 to 20000
+        remember prior = values.insert(i, i multiplied by 2)
+    end
+    repeat for each i from 1 to 20000
+        remember prior = values.insert(i, i multiplied by 3)
+    end
+    remember looked_up = 0
+    repeat for each i from 1 to 20000
+        inspect values.get(i)
+        case some(found)
+            set looked_up to looked_up plus found
+        case none
+            set looked_up to looked_up plus 0
+        end
+    end
+    remember misses = 0
+    repeat for each i from 20001 to 40000
+        when not values.contains(i)
+            set misses to misses plus 1
+        end
+    end
+    repeat for each i from 1 to 20000
+        when i modulo 2 is equal to 0
+            remember removed = values.remove(i)
+        end
+    end
+    remember total = 0
+    repeat for each key key and value value in values
+    set total to total plus key plus value
+    end
+    show total plus looked_up
+    show(values.length())
+    show misses
+end

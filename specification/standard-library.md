@@ -138,6 +138,7 @@ overridden by user implementations for built-in types.
 | Method | Receiver | Signature |
 | --- | --- | --- |
 | `length` | borrowed | `define length giving natural number` |
+| `capacity` | borrowed | `define capacity giving natural number` (allocated element slots) |
 | `is_empty` | borrowed | `define is_empty giving truth` |
 | `push` | changing | `define push with changing this and value as T giving nothing` |
 | `pop` | changing | `define pop with changing this giving option of T` |
@@ -154,6 +155,11 @@ overridden by user implementations for built-in types.
 - List literals `[e1, e2, ...]` evaluate left-to-right and move/copy elements into a
   new list (or inline array when the expected type is `array of T with N`, in which
   case the length MUST equal `N`).
+- `new_list()` starts with zero capacity. `new_list(n)` requests capacity for at least
+  `n` elements; zero is valid. The allocator may round positive requests according to
+  its growth policy, and `capacity()` returns the actual allocated element slots.
+  `clear` and removals retain the current capacity. Allocation/layout overflow and
+  allocation failure use the runtime's explicit abort policy.
 - `repeat for each x in xs` borrows; `changing` and `moving` forms are described in
   `type-system.md` §9 and `ownership.md` §4.
 
@@ -186,8 +192,11 @@ overridden by user implementations for built-in types.
 - Map literals have entries `key : value` inside `[...]` and require a known map type
   from context; `new_map()` creates an empty map. Entries are evaluated left to right;
   a later duplicate key replaces the earlier value (the old value is dropped).
-- Map iteration is not provided in v0.1; use `length`, keys? (no iteration API in
-  v0.1; documented limitation).
+- Immutable iteration uses `repeat for each key k and value v in m`; `changing value`
+  permits mutation of the value without structural changes. Moving iteration uses
+  `repeat for each key k and value v in moving m` and transfers owned keys/values.
+  Empty and tombstone slots are skipped. Iteration order is unspecified. Early exit
+  drops the current pair and all entries not yet yielded exactly once.
 
 ### 2.4 `text` and aggregates
 

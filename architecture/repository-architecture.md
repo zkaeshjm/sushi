@@ -1,14 +1,15 @@
 # Repository architecture
 
-**Status:** Phase 1 architecture; Phase 2 complete and Phase 3 core implemented.
-The `compiler/` Rust workspace now has `sushi-source`, `sushi-diagnostics`,
-`sushi-syntax`, `sushi-hir`, `sushi-types` and `sushi-ownership`; the frontend
-covers parsing, module interfaces, type/generic/exhaustiveness checking and
-ownership/borrow/region checks. The other future
-top-level areas (`runtime/`, `standard-library/`, `tools/`, `tests/`, `benchmarks/`,
-`documentation/`) still contain only placeholder
-READMEs; the remaining subdirectories shown below will be populated during their
-assigned milestones.
+**Status:** Phase 1 architecture; Phase 2 complete and Phase 4 native core
+implemented through Milestone 17. The `compiler/` Rust workspace has 13 crates:
+`sushi-source`, `sushi-diagnostics`, `sushi-syntax`, `sushi-hir`, `sushi-types`,
+`sushi-ownership`, `sushi-mono`, `sushi-ir`, `sushi-opt`, `sushi-lower`,
+`sushi-llvm`, `sushi-runtime` and `sushi-driver`, covering parsing, module
+interfaces, type/generic/exhaustiveness checking, ownership/borrow/region checks,
+deterministic monomorphization, SIR verification, lowering, optimization, textual
+LLVM 18 emission, runtime subset and CLI. Top-level `tests/`, `benchmarks/`,
+`examples/` and `specification/` are populated; `runtime/`, `standard-library/`,
+`tools/` and `documentation/` still contain placeholders or future plans.
 
 ## 1. Monorepo layout
 
@@ -75,7 +76,11 @@ See `architecture/compiler-architecture.md` §3 for the crate graph. Rules:
 - `sushi-syntax` depends only on `sushi-source`/diagnostics; no LLVM, no type info.
 - `sushi-types` depends on `sushi-hir`, never on IR/LLVM.
 - `sushi-ownership` depends on typed HIR/CFG; no LLVM.
-- `sushi-llvm` is the only crate linking LLVM (through `inkwell`, pinned LLVM version).
+- `sushi-mono` depends on syntax/HIR/types/diagnostics and no IR/LLVM; it produces a
+  deterministic concrete `MonoProgram` consumed by lowering and per-instance
+  ownership checks.
+- `sushi-llvm` is the only crate that knows LLVM; currently it emits textual LLVM 18
+  IR and `sushi-driver` invokes `llc`/`cc` (no `inkwell` dependency).
 - `sushi-driver` is the only crate that invokes linkers and the filesystem for outputs.
 - All crates deny `unsafe_code` except documented runtime/FFI shims; no `unwrap` on
   user-input paths (enforced by clippy lints in CI once code exists).

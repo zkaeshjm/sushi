@@ -458,6 +458,16 @@ impl<'a> Collector<'a> {
                 self.identifier(variable);
                 self.expression(collection);
             }
+            RepeatClause::ForEachMap {
+                key,
+                value,
+                collection,
+                ..
+            } => {
+                self.identifier(key);
+                self.identifier(value);
+                self.expression(collection);
+            }
             RepeatClause::While { condition } => self.expression(condition),
         }
         self.block(&repeat.body);

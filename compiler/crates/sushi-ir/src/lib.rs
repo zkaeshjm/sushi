@@ -192,6 +192,227 @@ pub enum Instruction {
     FreeBox { value: ValueId },
     /// Explicit drop marker.
     Drop { value: ValueId },
+    /// Create an empty list with the concrete element type.
+    ListNew { dest: ValueId, element: Type },
+    /// Create an empty list with storage reserved for at least `capacity` elements.
+    ListWithCapacity {
+        dest: ValueId,
+        capacity: ValueId,
+        element: Type,
+    },
+    /// Number of elements in a list.
+    ListLen {
+        dest: ValueId,
+        list: ValueId,
+        element: Type,
+    },
+    /// Current element capacity of a list.
+    ListCapacity {
+        dest: ValueId,
+        list: ValueId,
+        element: Type,
+    },
+    /// Pointer to the checked element at an index.
+    ListGetPtr {
+        dest: ValueId,
+        list: ValueId,
+        index: ValueId,
+        element: Type,
+    },
+    /// Optional borrowed view of an element at an index.
+    ListGetOption {
+        dest: ValueId,
+        list: ValueId,
+        index: ValueId,
+        element: Type,
+    },
+    /// Append an owned element.
+    ListPush {
+        dest: ValueId,
+        list: ValueId,
+        value: ValueId,
+        element: Type,
+    },
+    /// Remove and return the last element, if any.
+    ListPop {
+        dest: ValueId,
+        list: ValueId,
+        element: Type,
+    },
+    /// Remove and return the first element, if any.
+    ListPopFront {
+        dest: ValueId,
+        list: ValueId,
+        element: Type,
+    },
+    /// Insert an owned element at an index.
+    ListInsertAt {
+        dest: ValueId,
+        list: ValueId,
+        index: ValueId,
+        value: ValueId,
+        element: Type,
+    },
+    /// Remove and return the element at an index.
+    ListRemoveAt {
+        dest: ValueId,
+        list: ValueId,
+        index: ValueId,
+        element: Type,
+    },
+    /// Destroy all elements and reset the length to zero.
+    ListClear {
+        dest: ValueId,
+        list: ValueId,
+        element: Type,
+        drop_callback: String,
+    },
+    /// Destroy all elements and free the list allocation.
+    ListDestroy {
+        dest: ValueId,
+        list: ValueId,
+        element: Type,
+        drop_callback: String,
+    },
+    /// Deep-clone a list using the element clone helper.
+    ListClone {
+        dest: ValueId,
+        list: ValueId,
+        element: Type,
+        clone_callback: String,
+    },
+    /// Create an empty map with concrete key and value types.
+    MapNew {
+        dest: ValueId,
+        key: Type,
+        value: Type,
+    },
+    /// Number of entries in a map.
+    MapLen {
+        dest: ValueId,
+        map: ValueId,
+        key: Type,
+        value: Type,
+    },
+    /// Whether a map contains a key.
+    MapContains {
+        dest: ValueId,
+        map: ValueId,
+        key_operand: ValueId,
+        key: Type,
+        value: Type,
+        hash_callback: String,
+        eq_callback: String,
+    },
+    /// Optional borrowed view of the value stored for a key.
+    MapGetOption {
+        dest: ValueId,
+        map: ValueId,
+        key_operand: ValueId,
+        key: Type,
+        value: Type,
+        hash_callback: String,
+        eq_callback: String,
+    },
+    /// Insert or replace a key/value pair, returning the previous value.
+    MapInsert {
+        dest: ValueId,
+        map: ValueId,
+        key_operand: ValueId,
+        value_operand: ValueId,
+        key: Type,
+        value: Type,
+        hash_callback: String,
+        eq_callback: String,
+        key_drop_callback: String,
+    },
+    /// Remove a key/value pair, returning the owned value if present.
+    MapRemove {
+        dest: ValueId,
+        map: ValueId,
+        key_operand: ValueId,
+        key: Type,
+        value: Type,
+        hash_callback: String,
+        eq_callback: String,
+        key_drop_callback: String,
+    },
+    /// Remove all entries without freeing the map allocation.
+    MapClear {
+        dest: ValueId,
+        map: ValueId,
+        key: Type,
+        value: Type,
+        key_drop_callback: String,
+        value_drop_callback: String,
+    },
+    /// Destroy all entries and free the map allocation.
+    MapDestroy {
+        dest: ValueId,
+        map: ValueId,
+        key: Type,
+        value: Type,
+        key_drop_callback: String,
+        value_drop_callback: String,
+    },
+    /// Deep-clone a map using key/value clone helpers.
+    MapClone {
+        dest: ValueId,
+        map: ValueId,
+        key: Type,
+        value: Type,
+        hash_callback: String,
+        eq_callback: String,
+        clone_key_callback: String,
+        clone_value_callback: String,
+    },
+    /// Current slot capacity of a map.
+    MapCapacity {
+        dest: ValueId,
+        map: ValueId,
+        key: Type,
+        value: Type,
+    },
+    /// Slot state byte: 0 empty, 1 occupied, 2 tombstone.
+    MapSlotState {
+        dest: ValueId,
+        map: ValueId,
+        index: ValueId,
+        key: Type,
+        value: Type,
+    },
+    /// Pointer to the key stored in an occupied slot.
+    MapSlotKeyPtr {
+        dest: ValueId,
+        map: ValueId,
+        index: ValueId,
+        key: Type,
+        value: Type,
+    },
+    /// Pointer to the value stored in an occupied slot.
+    MapSlotValuePtr {
+        dest: ValueId,
+        map: ValueId,
+        index: ValueId,
+        key: Type,
+        value: Type,
+    },
+    /// Move the key out of an occupied slot.
+    MapTakeSlotKey {
+        dest: ValueId,
+        map: ValueId,
+        index: ValueId,
+        key: Type,
+        value: Type,
+    },
+    /// Move the value out of an occupied slot and tombstone the slot.
+    MapTakeSlotValue {
+        dest: ValueId,
+        map: ValueId,
+        index: ValueId,
+        key: Type,
+        value: Type,
+    },
 }
 
 /// Block terminator.
@@ -244,8 +465,11 @@ pub struct Function {
 pub struct Module {
     /// Functions.
     pub functions: Vec<Function>,
-    /// Structure layouts by canonical name.
+    /// Structure layouts by canonical name (fields may reference generic
+    /// parameters declared in `struct_generics`).
     pub structs: BTreeMap<String, Vec<Type>>,
+    /// Generic parameter names of each structure layout, in declaration order.
+    pub struct_generics: BTreeMap<String, Vec<String>>,
     /// Algebraic choice layouts by canonical name.
     pub enums: BTreeMap<String, EnumLayout>,
 }
@@ -257,6 +481,33 @@ pub struct EnumLayout {
     pub generics: Vec<String>,
     /// Payload field types for each variant in tag order.
     pub variants: Vec<Vec<Type>>,
+}
+
+/// Returns the concrete fields of a structure layout, substituting generic
+/// arguments where the layout declares generic parameters.
+#[must_use]
+pub fn struct_fields_for(
+    structs: &BTreeMap<String, Vec<Type>>,
+    struct_generics: &BTreeMap<String, Vec<String>>,
+    name: &str,
+    arguments: &[Type],
+) -> Option<Vec<Type>> {
+    let fields = structs.get(name)?;
+    let generics = struct_generics.get(name).cloned().unwrap_or_default();
+    if generics.is_empty() {
+        return Some(fields.clone());
+    }
+    let substitutions: Vec<(String, Type)> = generics
+        .iter()
+        .cloned()
+        .zip(arguments.iter().cloned())
+        .collect();
+    Some(
+        fields
+            .iter()
+            .map(|field| field.substitute(&substitutions))
+            .collect(),
+    )
 }
 
 /// Returns the variant payload layouts for an algebraic type.
@@ -311,6 +562,7 @@ impl Verification {
 #[must_use]
 pub fn verify_module(module: &Module) -> Verification {
     let mut errors = Vec::new();
+    verify_layouts(module, &mut errors);
     let mut names = BTreeSet::new();
     for function in &module.functions {
         if !names.insert(function.name.clone()) {
@@ -320,6 +572,184 @@ pub fn verify_module(module: &Module) -> Verification {
         verify_ownership(function, &mut errors);
     }
     Verification { errors }
+}
+
+fn verify_layouts(module: &Module, errors: &mut Vec<String>) {
+    for (name, fields) in &module.structs {
+        let generics: BTreeSet<&str> = module
+            .struct_generics
+            .get(name)
+            .map(|generics| generics.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        for field in fields {
+            verify_layout_type(
+                field,
+                &generics,
+                module,
+                &format!("structure `{name}` field"),
+                errors,
+            );
+        }
+    }
+    for (name, layout) in &module.enums {
+        let generics: BTreeSet<&str> = layout.generics.iter().map(String::as_str).collect();
+        for fields in &layout.variants {
+            for field in fields {
+                verify_layout_type(
+                    field,
+                    &generics,
+                    module,
+                    &format!("choice `{name}` payload"),
+                    errors,
+                );
+            }
+        }
+    }
+}
+
+fn verify_layout_type(
+    ty: &Type,
+    allowed_parameters: &BTreeSet<&str>,
+    module: &Module,
+    context: &str,
+    errors: &mut Vec<String>,
+) {
+    match ty {
+        Type::Parameter(parameter) => {
+            if !allowed_parameters.contains(parameter.as_str()) {
+                errors.push(format!(
+                    "{context}: unresolved generic parameter `{parameter}`"
+                ));
+            }
+        }
+        Type::SelfType | Type::Variable(_) | Type::Error => {
+            errors.push(format!("{context}: unresolved type `{ty}`"));
+        }
+        Type::List(inner)
+        | Type::Boxed(inner)
+        | Type::Option(inner)
+        | Type::Shared(inner)
+        | Type::Borrowed(inner)
+        | Type::Changing(inner)
+        | Type::RawPointer(inner)
+        | Type::Arena(inner)
+        | Type::Handle(inner)
+        | Type::Lock(inner)
+        | Type::ChannelSender(inner)
+        | Type::ChannelReceiver(inner)
+        | Type::ChannelPair(inner)
+        | Type::ThreadHandle(inner)
+        | Type::Array(inner, _) => {
+            verify_layout_type(inner, allowed_parameters, module, context, errors);
+        }
+        Type::Map(key, value) | Type::Result(key, value) => {
+            verify_layout_type(key, allowed_parameters, module, context, errors);
+            verify_layout_type(value, allowed_parameters, module, context, errors);
+        }
+        Type::Function { parameters, result } => {
+            for parameter in parameters {
+                verify_layout_type(parameter, allowed_parameters, module, context, errors);
+            }
+            verify_layout_type(result, allowed_parameters, module, context, errors);
+        }
+        Type::Named { name, arguments } => {
+            for argument in arguments {
+                verify_layout_type(argument, allowed_parameters, module, context, errors);
+            }
+            verify_named_arity(name, arguments.len(), module, context, errors);
+        }
+        Type::WholeNumber
+        | Type::NaturalNumber
+        | Type::SmallWholeNumber
+        | Type::Byte
+        | Type::Decimal
+        | Type::Truth
+        | Type::Text
+        | Type::Nothing => {}
+    }
+}
+
+fn verify_named_arity(
+    name: &str,
+    arguments: usize,
+    module: &Module,
+    context: &str,
+    errors: &mut Vec<String>,
+) {
+    if module.structs.contains_key(name) {
+        let expected = module.struct_generics.get(name).map_or(0, Vec::len);
+        if arguments != expected {
+            errors.push(format!(
+                "{context}: structure `{name}` expects {expected} type argument(s), found {arguments}"
+            ));
+        }
+    } else if let Some(layout) = module.enums.get(name) {
+        let expected = layout.generics.len();
+        if arguments != expected {
+            errors.push(format!(
+                "{context}: choice `{name}` expects {expected} type argument(s), found {arguments}"
+            ));
+        }
+    }
+}
+
+fn check_concrete_type(
+    module: &Module,
+    ty: &Type,
+    function: &Function,
+    context: &str,
+    errors: &mut Vec<String>,
+) {
+    if ty.contains_unresolved() {
+        errors.push(format!(
+            "function `{}` {context}: unresolved type `{ty}`",
+            function.name
+        ));
+        return;
+    }
+    check_named_arities(
+        module,
+        ty,
+        &format!("function `{}` {context}", function.name),
+        errors,
+    );
+}
+
+fn check_named_arities(module: &Module, ty: &Type, context: &str, errors: &mut Vec<String>) {
+    match ty {
+        Type::List(inner)
+        | Type::Boxed(inner)
+        | Type::Option(inner)
+        | Type::Shared(inner)
+        | Type::Borrowed(inner)
+        | Type::Changing(inner)
+        | Type::RawPointer(inner)
+        | Type::Arena(inner)
+        | Type::Handle(inner)
+        | Type::Lock(inner)
+        | Type::ChannelSender(inner)
+        | Type::ChannelReceiver(inner)
+        | Type::ChannelPair(inner)
+        | Type::ThreadHandle(inner)
+        | Type::Array(inner, _) => check_named_arities(module, inner, context, errors),
+        Type::Map(key, value) | Type::Result(key, value) => {
+            check_named_arities(module, key, context, errors);
+            check_named_arities(module, value, context, errors);
+        }
+        Type::Function { parameters, result } => {
+            for parameter in parameters {
+                check_named_arities(module, parameter, context, errors);
+            }
+            check_named_arities(module, result, context, errors);
+        }
+        Type::Named { name, arguments } => {
+            for argument in arguments {
+                check_named_arities(module, argument, context, errors);
+            }
+            verify_named_arity(name, arguments.len(), module, context, errors);
+        }
+        _ => {}
+    }
 }
 
 fn check_use(
@@ -387,8 +817,618 @@ pub fn block_order(function: &Function) -> Vec<usize> {
     postorder
 }
 
+fn collection_base(ty: &Type, want_map: bool) -> Option<&Type> {
+    match ty {
+        Type::Borrowed(inner) | Type::Changing(inner) => collection_base(inner, want_map),
+        Type::List(element) if !want_map => Some(element.as_ref()),
+        Type::Map(key, value) if want_map => {
+            // Map base is validated field-by-field by callers.
+            let _ = (key, value);
+            Some(ty)
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_callback_symbol(
+    module: &Module,
+    function: &Function,
+    block: BlockId,
+    symbol: &str,
+    parameters: &[Type],
+    result: &Type,
+    role: &str,
+    errors: &mut Vec<String>,
+) {
+    if symbol.is_empty() {
+        errors.push(format!(
+            "function `{}` block {:?}: empty {role} callback symbol",
+            function.name, block
+        ));
+        return;
+    }
+    let Some(callback) = module.functions.iter().find(|item| item.name == symbol) else {
+        errors.push(format!(
+            "function `{}` block {:?}: {role} callback `{symbol}` not found in module",
+            function.name, block
+        ));
+        return;
+    };
+    let actual_parameters: Vec<Type> = callback
+        .parameters
+        .iter()
+        .map(|(_, ty)| ty.clone())
+        .collect();
+    if actual_parameters != parameters || &callback.result != result {
+        errors.push(format!(
+            "function `{}` block {:?}: {role} callback `{symbol}` has signature ({actual_parameters:?}) -> `{}`, expected ({parameters:?}) -> `{result}`",
+            function.name, block, callback.result
+        ));
+    }
+}
+
+fn verify_collection_instruction(
+    instruction: &Instruction,
+    function: &Function,
+    block: BlockId,
+    defined: &BTreeMap<ValueId, Type>,
+    module: &Module,
+    errors: &mut Vec<String>,
+) {
+    let label = format!("function `{}` block {:?}", function.name, block);
+    let check_type = |ty: &Type, role: &str, errors: &mut Vec<String>| {
+        check_concrete_type(module, ty, function, role, errors);
+        if matches!(ty, Type::Borrowed(_) | Type::Changing(_)) {
+            errors.push(format!(
+                "{label}: {role} must be a concrete owned type, found view `{ty}`"
+            ));
+        }
+    };
+    let check_operand = |value: ValueId, context: &str, errors: &mut Vec<String>| {
+        check_use(function, block, value, defined, errors, context);
+    };
+    let expect = |value: ValueId, expected: &Type, context: &str, errors: &mut Vec<String>| {
+        if let Some(actual) = defined.get(&value) {
+            if actual != expected {
+                errors.push(format!(
+                    "{label}: {context} expects `{expected}`, found `{actual}`"
+                ));
+            }
+        }
+    };
+    let expect_list = |value: ValueId, element: &Type, errors: &mut Vec<String>| {
+        if let Some(actual) = defined.get(&value) {
+            match collection_base(actual, false) {
+                Some(inner)
+                    if inner == element
+                        && matches!(
+                            actual,
+                            Type::List(_) | Type::Borrowed(_) | Type::Changing(_)
+                        ) => {}
+                _ => errors.push(format!(
+                    "{label}: list operand expects `list of {element}`, found `{actual}`"
+                )),
+            }
+        }
+    };
+    let expect_map = |value: ValueId, key: &Type, value_ty: &Type, errors: &mut Vec<String>| {
+        if let Some(actual) = defined.get(&value) {
+            let expected = Type::Map(Box::new(key.clone()), Box::new(value_ty.clone()));
+            match collection_base(actual, true) {
+                Some(_) if crate::data_layout::strip_views(actual) == expected => {}
+                _ => errors.push(format!(
+                    "{label}: map operand expects `{expected}`, found `{actual}`"
+                )),
+            }
+        }
+    };
+    match instruction {
+        Instruction::ListNew { element, .. } => {
+            check_type(element, "list element type", errors);
+        }
+        Instruction::ListWithCapacity {
+            capacity, element, ..
+        } => {
+            check_type(element, "list element type", errors);
+            check_operand(*capacity, "list initial capacity", errors);
+            expect(
+                *capacity,
+                &Type::NaturalNumber,
+                "list initial capacity",
+                errors,
+            );
+        }
+        Instruction::ListLen { list, element, .. } => {
+            check_type(element, "list element type", errors);
+            check_operand(*list, "list length receiver", errors);
+            expect_list(*list, element, errors);
+        }
+        Instruction::ListCapacity { list, element, .. } => {
+            check_type(element, "list element type", errors);
+            check_operand(*list, "list capacity receiver", errors);
+            expect_list(*list, element, errors);
+        }
+        Instruction::ListGetPtr {
+            list,
+            index,
+            element,
+            ..
+        }
+        | Instruction::ListGetOption {
+            list,
+            index,
+            element,
+            ..
+        } => {
+            check_type(element, "list element type", errors);
+            check_operand(*list, "list access receiver", errors);
+            check_operand(*index, "list index", errors);
+            expect_list(*list, element, errors);
+            expect(*index, &Type::WholeNumber, "list index", errors);
+        }
+        Instruction::ListPush {
+            list,
+            value,
+            element,
+            ..
+        }
+        | Instruction::ListInsertAt {
+            list,
+            value,
+            element,
+            ..
+        } => {
+            check_type(element, "list element type", errors);
+            check_operand(*list, "list mutation receiver", errors);
+            check_operand(*value, "list element value", errors);
+            expect_list(*list, element, errors);
+            expect(*value, element, "list element value", errors);
+            if let Instruction::ListInsertAt { index, .. } = instruction {
+                check_operand(*index, "list insert index", errors);
+                expect(*index, &Type::WholeNumber, "list insert index", errors);
+            }
+        }
+        Instruction::ListPop { list, element, .. }
+        | Instruction::ListPopFront { list, element, .. } => {
+            check_type(element, "list element type", errors);
+            check_operand(*list, "list receiver", errors);
+            expect_list(*list, element, errors);
+        }
+        Instruction::ListRemoveAt {
+            list,
+            index,
+            element,
+            ..
+        } => {
+            check_type(element, "list element type", errors);
+            check_operand(*list, "list remove receiver", errors);
+            check_operand(*index, "list remove index", errors);
+            expect_list(*list, element, errors);
+            expect(*index, &Type::WholeNumber, "list remove index", errors);
+        }
+        Instruction::ListClear {
+            list,
+            element,
+            drop_callback,
+            ..
+        }
+        | Instruction::ListDestroy {
+            list,
+            element,
+            drop_callback,
+            ..
+        } => {
+            check_type(element, "list element type", errors);
+            check_operand(*list, "list destruction receiver", errors);
+            expect_list(*list, element, errors);
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                drop_callback,
+                &[Type::RawPointer(Box::new(element.clone()))],
+                &Type::Nothing,
+                "list drop",
+                errors,
+            );
+        }
+        Instruction::ListClone {
+            list,
+            element,
+            clone_callback,
+            ..
+        } => {
+            check_type(element, "list element type", errors);
+            check_operand(*list, "list clone receiver", errors);
+            expect_list(*list, element, errors);
+            let raw = Type::RawPointer(Box::new(element.clone()));
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                clone_callback,
+                &[raw.clone(), raw],
+                &Type::Nothing,
+                "list clone",
+                errors,
+            );
+        }
+        Instruction::MapNew { key, value, .. } => {
+            check_type(key, "map key type", errors);
+            check_type(value, "map value type", errors);
+        }
+        Instruction::MapLen {
+            map, key, value, ..
+        } => {
+            check_type(key, "map key type", errors);
+            check_type(value, "map value type", errors);
+            check_operand(*map, "map length receiver", errors);
+            expect_map(*map, key, value, errors);
+        }
+        Instruction::MapContains {
+            map,
+            key_operand,
+            key,
+            value,
+            hash_callback,
+            eq_callback,
+            ..
+        }
+        | Instruction::MapGetOption {
+            map,
+            key_operand,
+            key,
+            value,
+            hash_callback,
+            eq_callback,
+            ..
+        } => {
+            check_type(key, "map key type", errors);
+            check_type(value, "map value type", errors);
+            check_operand(*map, "map lookup receiver", errors);
+            check_operand(*key_operand, "map key operand", errors);
+            expect_map(*map, key, value, errors);
+            expect(*key_operand, key, "map key operand", errors);
+            let raw_key = Type::RawPointer(Box::new(key.clone()));
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                hash_callback,
+                std::slice::from_ref(&raw_key),
+                &Type::NaturalNumber,
+                "map hash",
+                errors,
+            );
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                eq_callback,
+                &[raw_key.clone(), raw_key],
+                &Type::Byte,
+                "map equality",
+                errors,
+            );
+        }
+        Instruction::MapInsert {
+            map,
+            key_operand,
+            value_operand,
+            key,
+            value,
+            hash_callback,
+            eq_callback,
+            key_drop_callback,
+            ..
+        } => {
+            check_type(key, "map key type", errors);
+            check_type(value, "map value type", errors);
+            check_operand(*map, "map insert receiver", errors);
+            check_operand(*key_operand, "map insert key", errors);
+            check_operand(*value_operand, "map insert value", errors);
+            expect_map(*map, key, value, errors);
+            expect(*key_operand, key, "map insert key", errors);
+            expect(*value_operand, value, "map insert value", errors);
+            let raw_key = Type::RawPointer(Box::new(key.clone()));
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                hash_callback,
+                std::slice::from_ref(&raw_key),
+                &Type::NaturalNumber,
+                "map hash",
+                errors,
+            );
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                eq_callback,
+                &[raw_key.clone(), raw_key.clone()],
+                &Type::Byte,
+                "map equality",
+                errors,
+            );
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                key_drop_callback,
+                &[raw_key],
+                &Type::Nothing,
+                "map key drop",
+                errors,
+            );
+        }
+        Instruction::MapRemove {
+            map,
+            key_operand,
+            key,
+            value,
+            hash_callback,
+            eq_callback,
+            key_drop_callback,
+            ..
+        } => {
+            check_type(key, "map key type", errors);
+            check_type(value, "map value type", errors);
+            check_operand(*map, "map remove receiver", errors);
+            check_operand(*key_operand, "map remove key", errors);
+            expect_map(*map, key, value, errors);
+            expect(*key_operand, key, "map remove key", errors);
+            let raw_key = Type::RawPointer(Box::new(key.clone()));
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                hash_callback,
+                std::slice::from_ref(&raw_key),
+                &Type::NaturalNumber,
+                "map hash",
+                errors,
+            );
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                eq_callback,
+                &[raw_key.clone(), raw_key.clone()],
+                &Type::Byte,
+                "map equality",
+                errors,
+            );
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                key_drop_callback,
+                &[raw_key],
+                &Type::Nothing,
+                "map key drop",
+                errors,
+            );
+        }
+        Instruction::MapClear {
+            map,
+            key,
+            value,
+            key_drop_callback,
+            value_drop_callback,
+            ..
+        }
+        | Instruction::MapDestroy {
+            map,
+            key,
+            value,
+            key_drop_callback,
+            value_drop_callback,
+            ..
+        } => {
+            check_type(key, "map key type", errors);
+            check_type(value, "map value type", errors);
+            check_operand(*map, "map cleanup receiver", errors);
+            expect_map(*map, key, value, errors);
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                key_drop_callback,
+                &[Type::RawPointer(Box::new(key.clone()))],
+                &Type::Nothing,
+                "map key drop",
+                errors,
+            );
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                value_drop_callback,
+                &[Type::RawPointer(Box::new(value.clone()))],
+                &Type::Nothing,
+                "map value drop",
+                errors,
+            );
+        }
+        Instruction::MapClone {
+            map,
+            key,
+            value,
+            hash_callback,
+            eq_callback,
+            clone_key_callback,
+            clone_value_callback,
+            ..
+        } => {
+            check_type(key, "map key type", errors);
+            check_type(value, "map value type", errors);
+            check_operand(*map, "map clone receiver", errors);
+            expect_map(*map, key, value, errors);
+            let raw_key = Type::RawPointer(Box::new(key.clone()));
+            let raw_value = Type::RawPointer(Box::new(value.clone()));
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                hash_callback,
+                std::slice::from_ref(&raw_key),
+                &Type::NaturalNumber,
+                "map hash",
+                errors,
+            );
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                eq_callback,
+                &[raw_key.clone(), raw_key.clone()],
+                &Type::Byte,
+                "map equality",
+                errors,
+            );
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                clone_key_callback,
+                &[raw_key.clone(), raw_key],
+                &Type::Nothing,
+                "map key clone",
+                errors,
+            );
+            check_callback_symbol(
+                module,
+                function,
+                block,
+                clone_value_callback,
+                &[raw_value.clone(), raw_value],
+                &Type::Nothing,
+                "map value clone",
+                errors,
+            );
+        }
+        Instruction::MapCapacity {
+            map, key, value, ..
+        } => {
+            check_type(key, "map key type", errors);
+            check_type(value, "map value type", errors);
+            check_operand(*map, "map receiver", errors);
+            expect_map(*map, key, value, errors);
+        }
+        Instruction::MapSlotState {
+            map,
+            index,
+            key,
+            value,
+            ..
+        }
+        | Instruction::MapSlotKeyPtr {
+            map,
+            index,
+            key,
+            value,
+            ..
+        }
+        | Instruction::MapSlotValuePtr {
+            map,
+            index,
+            key,
+            value,
+            ..
+        }
+        | Instruction::MapTakeSlotKey {
+            map,
+            index,
+            key,
+            value,
+            ..
+        }
+        | Instruction::MapTakeSlotValue {
+            map,
+            index,
+            key,
+            value,
+            ..
+        } => {
+            check_type(key, "map key type", errors);
+            check_type(value, "map value type", errors);
+            check_operand(*map, "map slot receiver", errors);
+            check_operand(*index, "map slot index", errors);
+            expect_map(*map, key, value, errors);
+            expect(*index, &Type::WholeNumber, "map slot index", errors);
+        }
+        _ => {}
+    }
+}
+
+fn collection_result_type(instruction: &Instruction) -> Option<(ValueId, Type)> {
+    let option_of = |ty: Type| Type::Option(Box::new(ty));
+    match instruction {
+        Instruction::ListNew { dest, element } => {
+            Some((*dest, Type::List(Box::new(element.clone()))))
+        }
+        Instruction::ListWithCapacity { dest, element, .. } => {
+            Some((*dest, Type::List(Box::new(element.clone()))))
+        }
+        Instruction::ListLen { dest, .. } => Some((*dest, Type::NaturalNumber)),
+        Instruction::ListCapacity { dest, .. } => Some((*dest, Type::NaturalNumber)),
+        Instruction::ListGetPtr { dest, element, .. } => {
+            Some((*dest, Type::RawPointer(Box::new(element.clone()))))
+        }
+        Instruction::ListGetOption { dest, element, .. } => {
+            Some((*dest, option_of(Type::Borrowed(Box::new(element.clone())))))
+        }
+        Instruction::ListPush { dest, .. }
+        | Instruction::ListInsertAt { dest, .. }
+        | Instruction::ListClear { dest, .. }
+        | Instruction::ListDestroy { dest, .. } => Some((*dest, Type::Nothing)),
+        Instruction::ListPop { dest, element, .. }
+        | Instruction::ListPopFront { dest, element, .. } => {
+            Some((*dest, option_of(element.clone())))
+        }
+        Instruction::ListRemoveAt { dest, element, .. } => Some((*dest, element.clone())),
+        Instruction::ListClone { dest, element, .. } => {
+            Some((*dest, Type::List(Box::new(element.clone()))))
+        }
+        Instruction::MapNew { dest, key, value } => Some((
+            *dest,
+            Type::Map(Box::new(key.clone()), Box::new(value.clone())),
+        )),
+        Instruction::MapLen { dest, .. } => Some((*dest, Type::NaturalNumber)),
+        Instruction::MapContains { dest, .. } => Some((*dest, Type::Truth)),
+        Instruction::MapGetOption { dest, value, .. } => {
+            Some((*dest, option_of(Type::Borrowed(Box::new(value.clone())))))
+        }
+        Instruction::MapInsert { dest, value, .. } | Instruction::MapRemove { dest, value, .. } => {
+            Some((*dest, option_of(value.clone())))
+        }
+        Instruction::MapClear { dest, .. } | Instruction::MapDestroy { dest, .. } => {
+            Some((*dest, Type::Nothing))
+        }
+        Instruction::MapClone {
+            dest, key, value, ..
+        } => Some((
+            *dest,
+            Type::Map(Box::new(key.clone()), Box::new(value.clone())),
+        )),
+        Instruction::MapCapacity { dest, .. } => Some((*dest, Type::NaturalNumber)),
+        Instruction::MapSlotState { dest, .. } => Some((*dest, Type::Byte)),
+        Instruction::MapSlotKeyPtr { dest, key, .. } => {
+            Some((*dest, Type::RawPointer(Box::new(key.clone()))))
+        }
+        Instruction::MapSlotValuePtr { dest, value, .. } => {
+            Some((*dest, Type::RawPointer(Box::new(value.clone()))))
+        }
+        Instruction::MapTakeSlotKey { dest, key, .. } => Some((*dest, key.clone())),
+        Instruction::MapTakeSlotValue { dest, value, .. } => Some((*dest, value.clone())),
+        _ => None,
+    }
+}
+
 fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String>) {
-    box_liveness::verify(function, errors);
+    box_liveness::verify(function, module, errors);
     if function.blocks.is_empty() {
         errors.push(format!("function `{}` has no blocks", function.name));
         return;
@@ -400,6 +1440,7 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
             function.name
         ));
     }
+    check_concrete_type(module, &function.result, function, "return type", errors);
     let mut defined: BTreeMap<ValueId, Type> = BTreeMap::new();
     let mut globally_seen = BTreeSet::new();
     for (value, ty) in &function.parameters {
@@ -409,18 +1450,40 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
                 function.name, value
             ));
         }
-        if ty.has_variable() || matches!(ty, Type::Error | Type::Parameter(_)) {
-            errors.push(format!(
-                "function `{}` unresolved parameter type `{ty}`",
-                function.name
-            ));
-        }
+        check_concrete_type(module, ty, function, "parameter type", errors);
         defined.insert(*value, ty.clone());
     }
     for block_index in block_order(function) {
         let block = &function.blocks[block_index];
         let mut local_defined = BTreeSet::new();
         for instruction in &block.instructions {
+            verify_collection_instruction(
+                instruction,
+                function,
+                block.id,
+                &defined,
+                module,
+                errors,
+            );
+            match instruction {
+                Instruction::ConstInt { ty, .. } | Instruction::Alloca { ty, .. } => {
+                    check_concrete_type(module, ty, function, "instruction type", errors);
+                }
+                Instruction::Call { result, .. } => {
+                    check_concrete_type(module, result, function, "call result type", errors);
+                }
+                Instruction::Convert { target, .. } => {
+                    check_concrete_type(module, target, function, "conversion target type", errors);
+                }
+                Instruction::FieldPtr { field_ty, .. }
+                | Instruction::VariantField { field_ty, .. } => {
+                    check_concrete_type(module, field_ty, function, "field type", errors);
+                }
+                Instruction::MakeVariant { ty, .. } | Instruction::AllocBox { ty, .. } => {
+                    check_concrete_type(module, ty, function, "instruction type", errors);
+                }
+                _ => {}
+            }
             match instruction {
                 Instruction::Copy { source, .. } => {
                     check_use(function, block.id, *source, &defined, errors, "copy")
@@ -552,8 +1615,13 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
                 } => {
                     check_use(function, block.id, *base, &defined, errors, "field base");
                     if let Some(Type::RawPointer(inner)) = defined.get(base) {
-                        if let Type::Named { name, .. } = inner.as_ref() {
-                            if let Some(fields) = module.structs.get(name) {
+                        if let Type::Named { name, arguments } = inner.as_ref() {
+                            if let Some(fields) = struct_fields_for(
+                                &module.structs,
+                                &module.struct_generics,
+                                name,
+                                arguments,
+                            ) {
                                 match fields.get(*index as usize) {
                                     Some(expected) if expected == field_ty => {}
                                     Some(expected) => errors.push(format!(
@@ -827,8 +1895,38 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
                     Some((*dest, Type::RawPointer(Box::new(field_ty.clone()))))
                 }
                 Instruction::Drop { .. } => None,
+                Instruction::ListNew { .. }
+                | Instruction::ListWithCapacity { .. }
+                | Instruction::ListLen { .. }
+                | Instruction::ListCapacity { .. }
+                | Instruction::ListGetPtr { .. }
+                | Instruction::ListGetOption { .. }
+                | Instruction::ListPush { .. }
+                | Instruction::ListPop { .. }
+                | Instruction::ListPopFront { .. }
+                | Instruction::ListInsertAt { .. }
+                | Instruction::ListRemoveAt { .. }
+                | Instruction::ListClear { .. }
+                | Instruction::ListDestroy { .. }
+                | Instruction::ListClone { .. }
+                | Instruction::MapNew { .. }
+                | Instruction::MapLen { .. }
+                | Instruction::MapContains { .. }
+                | Instruction::MapGetOption { .. }
+                | Instruction::MapInsert { .. }
+                | Instruction::MapRemove { .. }
+                | Instruction::MapClear { .. }
+                | Instruction::MapDestroy { .. }
+                | Instruction::MapClone { .. }
+                | Instruction::MapCapacity { .. }
+                | Instruction::MapSlotState { .. }
+                | Instruction::MapSlotKeyPtr { .. }
+                | Instruction::MapSlotValuePtr { .. }
+                | Instruction::MapTakeSlotKey { .. }
+                | Instruction::MapTakeSlotValue { .. } => collection_result_type(instruction),
             };
             if let Some((dest, ty)) = defined_value {
+                check_concrete_type(module, &ty, function, "defined value type", errors);
                 if !globally_seen.insert(dest) {
                     errors.push(format!(
                         "function `{}` block {:?}: duplicate definition of value {:?}",

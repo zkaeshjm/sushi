@@ -27,6 +27,7 @@ fn folds_integer_and_truth_constants_and_eliminates_dead_code() {
         functions: vec![builder.finish()],
         structs: std::collections::BTreeMap::new(),
         enums: std::collections::BTreeMap::new(),
+        struct_generics: std::collections::BTreeMap::new(),
     };
     let stats = optimize_module(&mut module);
     assert!(stats.folded >= 2, "{stats:?}");
@@ -75,6 +76,7 @@ fn folding_respects_wrapping_widths_and_defined_shifts() {
         functions: vec![builder.finish()],
         structs: std::collections::BTreeMap::new(),
         enums: std::collections::BTreeMap::new(),
+        struct_generics: std::collections::BTreeMap::new(),
     };
     let stats: OptStats = optimize_module(&mut module);
     assert!(stats.folded >= 3, "{stats:?}");
@@ -122,6 +124,7 @@ fn dead_code_elimination_preserves_side_effecting_instructions() {
         functions: vec![builder.finish()],
         structs: std::collections::BTreeMap::new(),
         enums: std::collections::BTreeMap::new(),
+        struct_generics: std::collections::BTreeMap::new(),
     };
     let stats = optimize_module(&mut module);
     assert!(stats.removed >= 1);
@@ -171,6 +174,7 @@ fn optimization_preserves_box_alloc_and_free_with_valid_verification() {
         functions: vec![builder.finish()],
         structs: std::collections::BTreeMap::new(),
         enums: std::collections::BTreeMap::new(),
+        struct_generics: std::collections::BTreeMap::new(),
     };
     assert!(verify_module(&module).is_ok());
     let stats = optimize_module(&mut module);

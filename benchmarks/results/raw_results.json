@@ -2,21 +2,21 @@
   "option": {
     "stdout": "200000020000000\n",
     "sushi_runs_ms": [
-      127.336096,
-      123.425926,
-      127.250125,
-      122.31574,
-      121.829455
+      69.793188,
+      34.382774,
+      71.346334,
+      69.01565,
+      68.977856
     ],
     "rust_runs_ms": [
-      16.17451,
-      14.879217,
-      15.698731,
-      15.672414,
-      16.568991
+      16.704492,
+      16.272994,
+      16.468186,
+      16.491324,
+      16.096336
     ],
-    "sushi_maxrss_kb": 11992,
-    "rust_maxrss_kb": 11988,
+    "sushi_maxrss_kb": 11860,
+    "rust_maxrss_kb": 11904,
     "called_symbols": [
       "sushi_show_whole"
     ],
@@ -25,21 +25,21 @@
   "result": {
     "stdout": "3666768666667\n",
     "sushi_runs_ms": [
-      46.17596,
-      45.861535,
-      45.601615,
-      48.252912,
-      46.84286
+      36.133579,
+      38.710486,
+      34.507502,
+      33.900595,
+      29.93018
     ],
     "rust_runs_ms": [
-      21.270074,
-      23.096878,
-      20.947283,
-      22.61153,
-      22.121495
+      21.777685,
+      26.18827,
+      22.690411,
+      11.934767,
+      17.286795
     ],
-    "sushi_maxrss_kb": 12024,
-    "rust_maxrss_kb": 11992,
+    "sushi_maxrss_kb": 11992,
+    "rust_maxrss_kb": 11752,
     "called_symbols": [
       "sushi_show_whole"
     ],
@@ -48,51 +48,47 @@
   "variant": {
     "stdout": "21333354666669\n",
     "sushi_runs_ms": [
-      168.552799,
-      164.828105,
-      158.354034,
-      158.613633,
-      153.447676
+      54.94387,
+      54.371289,
+      55.451601,
+      55.830374,
+      53.237801
     ],
     "rust_runs_ms": [
-      37.178898,
-      35.843654,
-      36.326999,
-      35.933251,
-      38.601968
+      36.604814,
+      36.968679,
+      40.188308,
+      41.415167,
+      42.100995
     ],
-    "sushi_maxrss_kb": 11992,
-    "rust_maxrss_kb": 11984,
+    "sushi_maxrss_kb": 11988,
+    "rust_maxrss_kb": 12156,
     "called_symbols": [
       "abort",
-      "sushi_show_whole",
-      "variant_main",
-      "variant_score"
+      "sushi_show_whole"
     ],
     "allocation_like_calls": []
   },
   "pattern": {
     "stdout": "12501200\n",
     "sushi_runs_ms": [
-      103.020519,
-      102.440531,
-      102.533455,
-      102.99273,
-      102.2581
+      36.171956,
+      36.933605,
+      38.995804,
+      40.306773,
+      38.45586
     ],
     "rust_runs_ms": [
-      14.262585,
-      13.013574,
-      12.760556,
-      13.256237,
-      12.634902
+      13.452571,
+      13.160742,
+      12.873137,
+      13.873887,
+      12.976287
     ],
-    "sushi_maxrss_kb": 11932,
-    "rust_maxrss_kb": 11992,
+    "sushi_maxrss_kb": 11968,
+    "rust_maxrss_kb": 11720,
     "called_symbols": [
       "abort",
-      "pattern_class_of",
-      "pattern_main",
       "sushi_show_whole"
     ],
     "allocation_like_calls": []
@@ -100,23 +96,22 @@
   "errors": {
     "stdout": "1800376799998\n",
     "sushi_runs_ms": [
-      89.871708,
-      89.897174,
-      88.69022,
-      89.116835,
-      90.680052
+      28.730983,
+      28.483298,
+      26.634086,
+      27.801878,
+      28.136432
     ],
     "rust_runs_ms": [
-      32.397547,
-      32.930676,
-      32.177681,
-      31.728719,
-      32.966599
+      33.136859,
+      37.195392,
+      35.434854,
+      31.628199,
+      38.756988
     ],
-    "sushi_maxrss_kb": 12156,
-    "rust_maxrss_kb": 12024,
+    "sushi_maxrss_kb": 11852,
+    "rust_maxrss_kb": 11992,
     "called_symbols": [
-      "errors_stage_two",
       "sushi_show_whole"
     ],
     "allocation_like_calls": []
@@ -124,23 +119,22 @@
   "destructors": {
     "stdout": "0\n500000\n1000000\n1500000\n3000000\n",
     "sushi_runs_ms": [
-      16.899433,
-      16.739717,
-      16.706858,
-      15.694184,
-      18.184506
+      10.614541,
+      10.445939,
+      10.288578,
+      9.531268,
+      10.578943
     ],
     "rust_runs_ms": [
-      11.370073,
-      11.304353,
-      11.167618,
-      11.265044,
-      11.290161
+      11.181762,
+      11.682593,
+      10.791413,
+      10.529572,
+      12.307308
     ],
-    "sushi_maxrss_kb": 12020,
-    "rust_maxrss_kb": 11988,
+    "sushi_maxrss_kb": 11740,
+    "rust_maxrss_kb": 11992,
     "called_symbols": [
-      "destructors_main",
       "sushi_show_whole"
     ],
     "allocation_like_calls": []
@@ -148,25 +142,24 @@
   "nested": {
     "stdout": "4500006000000\n",
     "sushi_runs_ms": [
-      301.98513,
-      297.385734,
-      300.547265,
-      290.146105,
-      296.461468
+      32.745846,
+      32.804023,
+      30.916825,
+      32.923799,
+      31.348889
     ],
     "rust_runs_ms": [
-      6.523421,
-      7.239369,
-      7.060177,
-      7.185272,
-      6.280073
+      7.496955,
+      6.475718,
+      6.723962,
+      7.161198,
+      7.022224
     ],
-    "sushi_maxrss_kb": 11988,
+    "sushi_maxrss_kb": 11972,
     "rust_maxrss_kb": 11992,
     "called_symbols": [
+      "__snested_2emain",
       "abort",
-      "nested_evaluate",
-      "nested_main",
       "sushi_show_whole"
     ],
     "allocation_like_calls": []
@@ -174,25 +167,24 @@
   "large_choice": {
     "stdout": "4500041625000\n",
     "sushi_runs_ms": [
-      125.015457,
-      180.630368,
-      180.733866,
-      182.176355,
-      176.764593
+      31.135301,
+      30.087072,
+      29.406909,
+      29.416877,
+      27.657188
     ],
     "rust_runs_ms": [
-      17.596079,
-      18.797446,
-      18.891238,
-      19.171957,
-      17.08714
+      13.599055,
+      20.679762,
+      20.446022,
+      22.750666,
+      20.240283
     ],
-    "sushi_maxrss_kb": 11992,
-    "rust_maxrss_kb": 12024,
+    "sushi_maxrss_kb": 11932,
+    "rust_maxrss_kb": 11992,
     "called_symbols": [
+      "__slarge__choice_2emain",
       "abort",
-      "large_choice_eval",
-      "large_choice_main",
       "sushi_show_whole"
     ],
     "allocation_like_calls": []
@@ -200,24 +192,23 @@
   "small_choice": {
     "stdout": "50000004999999\n",
     "sushi_runs_ms": [
-      91.337651,
-      146.290312,
-      147.579066,
-      142.78253,
-      147.239403
+      76.293961,
+      74.563317,
+      77.922252,
+      76.240125,
+      77.514826
     ],
     "rust_runs_ms": [
-      47.259937,
-      43.757076,
-      44.011394,
-      44.619722,
-      45.106924
+      40.174076,
+      52.49423,
+      50.320998,
+      53.584233,
+      45.335775
     ],
-    "sushi_maxrss_kb": 11872,
-    "rust_maxrss_kb": 12156,
+    "sushi_maxrss_kb": 11712,
+    "rust_maxrss_kb": 11868,
     "called_symbols": [
       "abort",
-      "small_choice_eval",
       "sushi_show_whole"
     ],
     "allocation_like_calls": []
@@ -225,21 +216,21 @@
   "box_alloc": {
     "stdout": "500001000000\n",
     "sushi_runs_ms": [
-      104.22645,
-      330.424666,
-      77.57031,
-      92.134741,
-      179.032996
+      111.099005,
+      113.609296,
+      118.834317,
+      85.584053,
+      119.403082
     ],
     "rust_runs_ms": [
-      13.478641,
-      13.434068,
-      13.788675,
-      13.501071,
-      11.698625
+      13.814841,
+      9.457156,
+      10.519214,
+      14.147848,
+      10.102469
     ],
-    "sushi_maxrss_kb": 11968,
-    "rust_maxrss_kb": 11968,
+    "sushi_maxrss_kb": 11772,
+    "rust_maxrss_kb": 11676,
     "called_symbols": [
       "sushi_alloc_box",
       "sushi_free_box",
@@ -252,26 +243,26 @@
   "recursive": {
     "stdout": "24000000\n",
     "sushi_runs_ms": [
-      3704.176119,
-      3785.950204,
-      3828.865212,
-      3655.516648,
-      3346.019968
+      1493.660238,
+      1727.727916,
+      1876.876717,
+      1688.025061,
+      1551.056278
     ],
     "rust_runs_ms": [
-      1567.168442,
-      1586.813373,
-      1557.177293,
-      1513.852482,
-      1545.104873
+      1480.2256,
+      1514.911905,
+      1506.004772,
+      1491.184449,
+      1505.09083
     ],
-    "sushi_maxrss_kb": 11860,
-    "rust_maxrss_kb": 12020,
+    "sushi_maxrss_kb": 11924,
+    "rust_maxrss_kb": 11992,
     "called_symbols": [
+      "__sdrop__Named______name______recursive__Tree______arguments____________",
+      "__srecursive_2emake__tree",
+      "__srecursive_2etotal",
       "abort",
-      "drop_Named___name___recursive_Tree___arguments______",
-      "recursive_make_tree",
-      "recursive_total",
       "sushi_alloc_box",
       "sushi_free_box",
       "sushi_show_whole"

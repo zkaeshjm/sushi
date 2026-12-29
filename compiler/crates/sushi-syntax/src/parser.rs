@@ -3625,7 +3625,47 @@ impl<'a> Parser<'a> {
                 let _ = self.parse_terminated_block(opener);
                 return None;
             };
-            if self.eat_keyword(Keyword::In).is_some() {
+            if variable.name == "key" && self.peek_is_identifier(0) {
+                if changing {
+                    let span = variable.span;
+                    self.emit(
+                        codes::EXPECTED_TOKEN,
+                        "map iteration keys cannot be `changing`".to_owned(),
+                        span,
+                        "keys are borrowed immutably",
+                    );
+                }
+                let Some(key_name) = self.expect_identifier() else {
+                    let _ = self.parse_terminated_block(opener);
+                    return None;
+                };
+                let _ = self.expect_keyword(Keyword::And);
+                let changing_value = self.eat_keyword(Keyword::Changing).is_some();
+                let value_word_span = self.current().span;
+                let value_word = self.expect_identifier();
+                if value_word.as_ref().is_none_or(|word| word.name != "value") {
+                    self.emit(
+                        codes::EXPECTED_TOKEN,
+                        "expected `value` after `and` in map iteration".to_owned(),
+                        value_word_span,
+                        "expected `value`",
+                    );
+                }
+                let Some(value_name) = self.expect_identifier() else {
+                    let _ = self.parse_terminated_block(opener);
+                    return None;
+                };
+                let _ = self.expect_keyword(Keyword::In);
+                let moving = self.eat_keyword(Keyword::Moving).is_some();
+                let collection = self.parse_statement_expression();
+                RepeatClause::ForEachMap {
+                    key: key_name,
+                    changing_value,
+                    value: value_name,
+                    moving,
+                    collection,
+                }
+            } else if self.eat_keyword(Keyword::In).is_some() {
                 let moving = self.eat_keyword(Keyword::Moving).is_some();
                 let collection = self.parse_statement_expression();
                 RepeatClause::ForEach {

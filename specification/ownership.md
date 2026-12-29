@@ -147,6 +147,19 @@ re-checks after every optimization pass.
     `x.field` are allowed; moving out of `x` is forbidden. Resizing/assigning/using `c`
     in the body is forbidden;
   - after the loop, the collection is usable again.
+- **Map loop** `repeat for each key k and [changing] value v in m`:
+  - borrows the map for the whole loop; `k` and an unchanged `v` are immutable
+    views for non-Copy types (Copy types are copied);
+  - `changing value` gives `v` an exclusive view of that value, while keeping the
+    key and map structure immutable. Insertion, removal and other structural
+    mutation conflict with the loop borrow;
+  - iteration order is unspecified.
+- **Moving map loop** `repeat for each key k and value v in moving m`:
+  - consumes the map. Each occupied slot's key and value transfer to owned loop
+    bindings exactly once; empty and tombstone slots are skipped;
+  - each yielded pair is dropped at iteration end unless moved. On break, continue,
+    or return, the current pair is cleaned up according to its ownership state and
+    the consumed map destroys only entries that remain occupied.
 - **Moving loop** `repeat for each x in moving c`:
   - consumes `c` (non-Copy must be a movable place/value);
   - each iteration moves the next owned element into the immutable binding `x`; the
@@ -203,42 +216,28 @@ At every program point, for every place `p`:
   immutably (no exclusive access to `shared` is ever possible; a `box` can be opened
   only by moving the box itself).
 
-### 5.3 Lifetimes and non-lexical borrows
+### 5.3 Lifetimes and borrow retention
 
 A borrow's **lifetime** is the set of program points at which it may still be used.
-The compiler computes, for each borrow, the minimal region covering:
-
-- its creation point (for a call argument, the call point);
-- every use of the borrow, every reborrow derived from it, and every use of a value
-  derived from the borrow (including `option of borrowed T` returned from a call);
-- for borrows stored implicitly in pattern bindings, every use of the binding.
-
-Lifetimes end at the last use, not necessarily at the end of the lexical block
-(non-lexical lifetimes). A borrow of a value created from another borrow ends when the
-source borrow ends at the latest. Borrow-checking conflicts are reported at the point
-of the conflicting use, with a note pointing to the earlier borrow and the place
-borrowed. The compiler inserts no runtime checks for borrows.
+The ownership CFG tracks conflicts through branches and loops. Temporary call borrows
+end after the call. When a borrowed result is stored in a local, the compiler keeps
+its borrow tokens through that local's lexical scope, including nested `option` and
+`result` wrappers and results returned by borrowed helpers. This is conservative:
+the current checker does not end a stored borrow at its last use, so a safe mutation
+later in the same scope may be rejected. Borrow-return checking rejects a reference
+derived from an owned local or owned collection parameter; supported returned borrows
+must derive from a borrowed view/parameter. The compiler inserts no runtime checks
+for borrows.
 
 ### 5.4 Returning borrows and elision
 
-A return type may contain `borrowed` at top level or nested once in
-`option`/`result`. The lifetime of returned borrows is determined by these elision
-rules:
-
-1. If the method has a receiver (`this`, in any mode except `owning this`), returned
-   borrows are tied to the receiver's borrow. (An `owning this` method cannot return a
-   borrow.)
-2. Otherwise, if the function has exactly one `borrowed` or `changing` parameter,
-   returned borrows are tied to that parameter's borrow. A `changing` parameter may be
-   reborrowed immutably for the return.
-3. Otherwise, a return type containing a borrow is a compile-time error
-   (`E-BORROW-ELISION`): there is no explicit lifetime syntax in v0.1. The function
-   must return owned data, an index/handle, or be written as a borrowed-receiver method.
-
-The caller of a function returning a borrow must keep the source place alive and
-unmoved/unmutated as long as the returned borrow is used. The borrow of an auto-borrow
-argument therefore lasts until the last use of the returned borrow (not just the call
-statement).
+There is no explicit lifetime syntax in v0.1. A returned borrow must derive from a
+borrowed receiver or borrowed/changing parameter; returning a reference derived from
+an owned local or owned collection parameter is rejected with `E0405`. The caller of
+a function returning a borrow must keep its source place alive and unmoved/unmutated
+while the result is live. When the result is stored, its argument borrow currently
+lasts through the local scope rather than only through the last use. This rule also
+applies when the result is wrapped in `option` or `result`.
 
 ### 5.5 Forbidden escapes
 
@@ -268,6 +267,11 @@ checking.
   or returning a freed/moved box and rejects double frees on any control-flow
   path, while drop-glue frees guarded by runtime flags are treated as conditional
   (trusted by construction because the flag is cleared when the value is moved).
+- Box verification uses explicit allocation identities and alias provenance:
+  copies, slot loads, aggregate/variant payloads and nested box derefs preserve
+  the originating allocation identity; freeing an allocation invalidates every
+  tracked alias. Owned box arguments are consumed by the callee, borrowed box
+  views keep caller ownership, and calls to unverified functions are conservative.
 
 ## 6. Closures and captures
 

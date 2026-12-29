@@ -1,22 +1,23 @@
 # Compiler
 
-**Status: Phase 2 complete; Phase 3 core and Phase 4 native-core/algebraic milestone
-implemented.** The workspace implements the source manager, diagnostics, lexer, untyped
-AST, full parser, canonical debug printer, syntax conformance runner, HIR/module
-interfaces, type checker with generic inference/exhaustiveness/guards/contract
-resolution, ownership/borrow/region/Sendable analysis including CFG data-flow and drop
-flags, SIR with structural/ownership/variant verification, lowering for the core
-subset plus choices/option/result/patterns/`attempt`/fallbacks, textual LLVM 18
-backend, optimizer, runtime subset and `sushi` driver/CLI. Collections, boxes,
-closures, imported functions/choices and full generic monomorphization remain outside
-the native subset.
+**Status: Phase 2 complete; Phase 3 core and Phase 4 native-core/algebraic plus
+heap-provenance/generic-monomorphization milestones implemented.** The workspace
+implements the source manager, diagnostics, lexer, untyped AST, full parser, canonical
+debug printer, syntax conformance runner, HIR/module interfaces, type checker with
+generic inference/exhaustiveness/guards/contract resolution, ownership/borrow/region/
+Sendable analysis including CFG data-flow and drop flags, deterministic generic
+monomorphization, SIR with structural/ownership/variant verification, lowering for the
+core subset plus choices/option/result/patterns/`attempt`/fallbacks/boxes/recursive
+types/generic instances, textual LLVM 18 backend, optimizer, runtime subset and
+`sushi` driver/CLI. Collections, closures and imported functions/choices remain
+outside the native subset.
 
 ## Implemented crates
 
 - `crates/sushi-source` — `FileId`, byte `Span`s, `SourceMap`, UTF-8 validation, BOM
   stripping, line tables, CRLF-aware line text and one-based Unicode-scalar columns.
 - `crates/sushi-diagnostics` — diagnostic codes (lexical `E0001`–`E0007`, parser
-  `E0100`–`E0108`, resolution `E0200`–`E0205`, types `E0300`–`E0317`, ownership
+  `E0100`–`E0108`, resolution `E0200`–`E0205`, types `E0300`–`E0319`, ownership
   `E0400`–`E0409`), severities, primary/secondary labels, notes, replacement
   suggestions with applicability, `DiagnosticBag`, and `HumanRenderer` for plain-text
   source snippets. The renderer handles gutter widths, tabs, multi-line spans,
@@ -54,9 +55,23 @@ the native subset.
     UTF-8 bytes through `SourceMap`, and verify that diagnostic-free parses contain
     no `Missing` nodes.
 
+Additional implemented crates: `sushi-hir` (resolved types, module interfaces,
+prelude contracts, imports), `sushi-types` (type checker, unifier, bounds, patterns,
+guards), `sushi-ownership` (CFG move/borrow/drop analysis and per-instance generic
+checking), `sushi-mono` (dedicated deterministic monomorphization phase producing
+`MonoProgram`, validating concrete types/bounds, rejecting expanding recursion with
+`E0319`, and assigning collision-free symbols), `sushi-ir` (typed SSA SIR with
+structural/variant/ownership/provenance verification and canonical `DataLayout`),
+`sushi-opt` (constant folding and DCE), `sushi-lower` (consumes `MonoProgram` and
+emits concrete SIR), `sushi-llvm` (textual LLVM 18 emission with injective `__s`
+symbol mangling), `sushi-runtime` (native runtime subset) and `sushi-driver` (CLI
+and pipeline). See `../architecture/monomorphization.md` for the M17 phase details.
+
 The workspace forbids `unsafe` code and has no external crate dependencies. Rust
 1.101.0 (with `rustfmt` and `clippy`) is pinned in the repository-root
-`rust-toolchain.toml`. LLVM is not required until Phase 4 and is not installed yet.
+`rust-toolchain.toml`. Native compilation requires LLVM 18 (`llc`/`opt`) located via
+`SUSHI_LLC`/PATH or the local `/tmp/opencode/llvmroot` toolchain; the driver does not
+silently fall back when LLVM is missing.
 
 ## Commands
 
@@ -71,9 +86,12 @@ cargo fmt --all -- --check
 Regenerate the golden AST snapshots after an intentional AST/debug-format change
 with `SUSHI_UPDATE_GOLDEN=1 cargo test -p sushi-syntax --test golden`.
 
-The workspace has 196 integration tests (milestones 2.0–4 plus ownership engine v1,
+The workspace has 227 integration tests (milestones 2.0–4 plus ownership engine v1,
 the algebraic-types milestone, the shared-payload layout + box/recursive milestone,
-and the target-aware layout + path-sensitive box-verifier milestone):
+the target-aware layout + path-sensitive box-verifier milestone, the heap
+provenance/interprocedural-ownership-contract milestone, the heap provenance
+soundness-hardening milestone, the typed shared-payload choice milestone and the
+generic monomorphization milestone):
 11 for source maps/spans (including
 invalid UTF-8, BOM, CRLF, Unicode, empty files and trailing newlines), 13 for
 diagnostics and rendering (including an exact golden rendering with
@@ -93,20 +111,25 @@ conformance-runner suite over 18 manifest cases (full syntax, all lexical/parser
 diagnostic codes and multi-error recovery), 4 HIR interface tests, 7 type-checker
 tests, 5 ownership AST/CFG integration tests, 7 CFG ownership-v1 tests, 6 native
 ownership tests, 4 SIR variant-verifier tests, 5 SIR ownership-verifier tests, 3
-optimizer tests, 3 native core/driver tests, and 8 algebraic native/diagnostic tests.
-All 35 example programs pass syntax, type and ownership checks with zero diagnostics;
-ten core examples and the algebraic test programs compile and run natively.
+optimizer tests, 3 native core/driver tests, 8 algebraic native/diagnostic tests,
+7 monomorphization unit/diagnostic tests, 9 generic native/diagnostic tests, 2 generic
+ownership-instance tests, 2 concrete SIR-verifier tests and 1 LLVM symbol-mangling
+test. Box/provenance and generic tests add cases for shared-payload variants,
+recursive cleanup, provenance aliasing, per-instance ownership and generic
+instances. All 35 example programs pass syntax, type and ownership checks with zero
+diagnostics; ten core examples, `examples/generics`, and the algebraic/box/generic
+test programs compile and run natively.
 
 ## Not yet implemented
 
 Planned crates and milestones, created incrementally:
 
-- Remaining Phase 4 features (lists/maps, closures, full generic monomorphization,
-  imported/standard-library lowering, more optimization passes, release `-O` driver
-  path, a pointer-based algebraic representation to recover shared-layout
+- Remaining Phase 4 features (lists/maps, closures, imported/standard-library
+  lowering including imported generic bodies, more optimization passes, release `-O`
+  driver path, a pointer-based algebraic representation to recover shared-layout
   performance) and Phases 5–8 (full memory system, standard-library implementation,
-  tools, broader benchmarks). Boxes/recursive choices are native now; collections
-  remain.
+  tools, broader benchmarks). Boxes/recursive choices and generic functions,
+  structures and choices are native now; collections and closures remain.
 - Algebraic types, pattern matching/guards, `attempt` and ownership cleanup semantics
   are documented in `../../architecture/algebraic-types.md` and
   `../../architecture/ownership-analysis.md`; benchmark methodology/results are in
