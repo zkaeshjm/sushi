@@ -80,6 +80,69 @@ end
 }
 
 #[test]
+fn closure_metadata_records_copy_move_and_nested_captures() {
+    let source = "\
+define main giving nothing
+    remember factor = 10
+    remember prefix = \"value: \"
+    remember first = taking value as whole number giving value multiplied by factor
+    remember second = taking
+        remember nested = taking giving prefix
+        give back nested
+    end
+    show first(2)
+    remember nested_result = second()
+    show nested_result()
+end
+";
+    let (typed, bag) = check(source);
+    assert!(bag.iter().next().is_none());
+    assert!(
+        typed.diagnostics.iter().next().is_none(),
+        "unexpected diagnostics: {:?}",
+        typed
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.clone()))
+            .collect::<Vec<_>>()
+    );
+
+    assert_eq!(typed.closure_captures.len(), 3);
+    let first_descriptor = typed
+        .closure_captures
+        .values()
+        .find(|captures| captures.iter().any(|capture| capture.name == "factor"))
+        .expect("factor capture");
+    assert_eq!(first_descriptor.len(), 1);
+    assert_eq!(
+        first_descriptor[0].ownership,
+        sushi_types::CaptureOwnership::Copy
+    );
+
+    let prefix_descriptor = typed
+        .closure_captures
+        .values()
+        .find(|captures| captures.iter().any(|capture| capture.name == "prefix"))
+        .expect("prefix capture");
+    assert_eq!(
+        prefix_descriptor[0].ownership,
+        sushi_types::CaptureOwnership::Owned
+    );
+
+    assert!(typed.closure_environments.iter().all(|(id, descriptor)| {
+        descriptor.closure_id == *id
+            && descriptor.fields.len()
+                == descriptor
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, field)| field.field_index == *index)
+                    .count()
+    }));
+    assert!(typed.validate_closure_metadata().is_empty());
+}
+
+#[test]
 fn negative_type_cases_report_stable_codes() {
     let cases: &[(&str, &str)] = &[
         (

@@ -1,0 +1,18 @@
+[package]
+name = "sushi-mono"
+description = "Deterministic generic monomorphization and instance discovery for Sushi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+sushi-source.workspace = true
+sushi-diagnostics.workspace = true
+sushi-syntax.workspace = true
+sushi-hir.workspace = true
+sushi-types.workspace = true
+
+[lints]
+workspace = true

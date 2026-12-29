@@ -2,20 +2,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::implemented_contract;
 use sushi_diagnostics::{Diagnostic, DiagnosticBag, Label, codes};
 use sushi_hir::Type;
 use sushi_hir::interface::{
     CaseInfo, ChoiceInfo, ContractInfo, FunctionInfo, MethodInfo, ModuleInterface, ReceiverKind,
     StructureInfo, prelude_interface, resolve_type, standard_modules,
 };
+use sushi_source::Span;
 use sushi_syntax::Identifier;
 use sushi_syntax::ast::{
     self, BinaryOperator, Block, ClosureBody, Expression, ExpressionKind, Literal, MethodParameter,
-    Pattern, PatternKind, PatternLiteral, Place, PlaceKind, RepeatClause, Statement, StatementKind,
-    Type as AstType, UnaryOperator,
+    NodeId, Pattern, PatternKind, PatternLiteral, Place, PlaceKind, RepeatClause, Statement,
+    StatementKind, Type as AstType, UnaryOperator,
 };
 
-use crate::{ResolvedCall, ResolvedName, TypedProgram};
+use crate::{
+    CaptureMode, CaptureOwnership, ClosureCapture, ClosureEnvironmentDescriptor, ClosureId,
+    ClosureTypeInfo, EnvironmentField, ResolvedCall, ResolvedName, TypedProgram, VariableId,
+};
 
 trait CallArgumentExt {
     fn argument_name(&self) -> Option<&Identifier>;
@@ -236,6 +241,7 @@ impl Unifier {
 struct Local {
     ty: Type,
     mutable: bool,
+    variable_id: Option<NodeId>,
 }
 
 #[derive(Default)]
@@ -280,6 +286,9 @@ pub(crate) fn check(
             resolutions: BTreeMap::new(),
             calls: BTreeMap::new(),
             diagnostics: DiagnosticBag::new(),
+            closure_captures: BTreeMap::new(),
+            closure_types: BTreeMap::new(),
+            closure_environments: BTreeMap::new(),
         },
         scopes: Vec::new(),
         constant_types: BTreeMap::new(),
@@ -337,13 +346,27 @@ impl Checker<'_> {
         self.scopes.pop();
     }
 
-    fn insert_local(&mut self, name: &str, ty: Type, mutable: bool, span: sushi_source::Span) {
+    fn insert_local(
+        &mut self,
+        name: &str,
+        ty: Type,
+        mutable: bool,
+        variable_id: Option<NodeId>,
+        span: sushi_source::Span,
+    ) {
         if let Some(scope) = self.scopes.last_mut() {
             if scope.locals.contains_key(name) {
                 // This is checked before insertion by the callers where needed.
                 let _ = span;
             }
-            scope.locals.insert(name.to_owned(), Local { ty, mutable });
+            scope.locals.insert(
+                name.to_owned(),
+                Local {
+                    ty,
+                    mutable,
+                    variable_id,
+                },
+            );
         }
     }
 
@@ -552,118 +575,29 @@ impl Checker<'_> {
 
     fn implements_contract(&self, ty: &Type, contract: &str) -> bool {
         let base = self.strip_all(ty);
-        if self.find_implementation(contract, &base).is_some() {
+        if let Type::Parameter(name) = &base {
+            if let Some((_, bounds)) = self.generics.iter().find(|(name_, _)| name_ == name) {
+                for bound in bounds {
+                    if let Some(canonical) = self.resolve_bound_name(bound) {
+                        if self.contract_extends(&canonical, contract) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        implemented_contract(self.interface, &self.catalog, &base, contract)
+    }
+
+    fn contract_extends(&self, contract: &str, target: &str) -> bool {
+        if contract == target {
             return true;
         }
-        match (contract, &base) {
-            (
-                "Cloneable",
-                Type::WholeNumber
-                | Type::NaturalNumber
-                | Type::SmallWholeNumber
-                | Type::Byte
-                | Type::Decimal
-                | Type::Truth
-                | Type::Text
-                | Type::Nothing
-                | Type::RawPointer(_)
-                | Type::Handle(_),
-            ) => true,
-            (
-                "Cloneable",
-                Type::List(inner)
-                | Type::Boxed(inner)
-                | Type::Option(inner)
-                | Type::Array(inner, _),
-            ) => self.implements_contract(inner, "Cloneable"),
-            ("Cloneable", Type::Map(k, v) | Type::Result(k, v)) => {
-                self.implements_contract(k, "Cloneable") && self.implements_contract(v, "Cloneable")
-            }
-            ("Cloneable", Type::Shared(_) | Type::Lock(_) | Type::ChannelSender(_)) => true,
-            ("Cloneable", Type::Named { name, .. }) => name == "Problem",
-            (
-                "Equal",
-                Type::WholeNumber
-                | Type::NaturalNumber
-                | Type::SmallWholeNumber
-                | Type::Byte
-                | Type::Decimal
-                | Type::Truth
-                | Type::Text
-                | Type::Nothing
-                | Type::Handle(_),
-            ) => true,
-            ("Equal", Type::Option(inner)) => self.implements_contract(inner, "Equal"),
-            ("Equal", Type::Result(a, b)) => {
-                self.implements_contract(a, "Equal") && self.implements_contract(b, "Equal")
-            }
-            ("Equal", Type::Named { name, .. }) => name == "Problem",
-            (
-                "Ordered",
-                Type::WholeNumber
-                | Type::NaturalNumber
-                | Type::SmallWholeNumber
-                | Type::Byte
-                | Type::Text,
-            ) => true,
-            (
-                "Addable" | "Subtractable" | "Multipliable" | "Dividable" | "Remainderable",
-                Type::WholeNumber
-                | Type::NaturalNumber
-                | Type::SmallWholeNumber
-                | Type::Byte
-                | Type::Decimal,
-            ) => true,
-            (
-                "Negatable",
-                Type::WholeNumber
-                | Type::NaturalNumber
-                | Type::SmallWholeNumber
-                | Type::Byte
-                | Type::Decimal,
-            ) => true,
-            (
-                "BitwiseNot",
-                Type::WholeNumber | Type::NaturalNumber | Type::SmallWholeNumber | Type::Byte,
-            ) => true,
-            (
-                "Displayable",
-                Type::WholeNumber
-                | Type::NaturalNumber
-                | Type::SmallWholeNumber
-                | Type::Byte
-                | Type::Decimal
-                | Type::Truth
-                | Type::Text
-                | Type::Nothing
-                | Type::Handle(_),
-            ) => true,
-            (
-                "Displayable",
-                Type::Option(inner)
-                | Type::List(inner)
-                | Type::Array(inner, _)
-                | Type::Boxed(inner)
-                | Type::Shared(inner),
-            ) => self.implements_contract(inner, "Displayable"),
-            ("Displayable", Type::Result(a, b)) => {
-                self.implements_contract(a, "Displayable")
-                    && self.implements_contract(b, "Displayable")
-            }
-            ("Displayable", Type::Named { name, .. }) => name == "Problem",
-            (
-                "Hashable",
-                Type::WholeNumber
-                | Type::NaturalNumber
-                | Type::SmallWholeNumber
-                | Type::Byte
-                | Type::Truth
-                | Type::Text
-                | Type::Handle(_),
-            ) => true,
-            ("Cleanup", _) => false,
-            _ => false,
-        }
+        self.find_contract(contract).is_some_and(|info| {
+            info.supercontracts
+                .iter()
+                .any(|supercontract| self.contract_extends(supercontract, target))
+        })
     }
 
     fn type_is_sendable(&self, ty: &Type) -> bool {
@@ -1003,7 +937,13 @@ impl Checker<'_> {
             self.program
                 .binding_types
                 .insert(ast_parameter.name.id, parameter.ty.clone());
-            self.insert_local(&parameter.name, parameter.ty.clone(), true, parameter.span);
+            self.insert_local(
+                &parameter.name,
+                parameter.ty.clone(),
+                true,
+                Some(ast_parameter.name.id),
+                parameter.span,
+            );
         }
         let falls_through = self.check_block(&function.body, &info.result);
         self.pop_scope();
@@ -1057,24 +997,34 @@ impl Checker<'_> {
         self.push_scope();
         if let Some(target) = &self_type {
             let mutable = receiver != ReceiverKind::Borrowed;
-            self.insert_local("this", target.clone(), mutable, method.name.span);
+            self.insert_local(
+                "this",
+                target.clone(),
+                mutable,
+                Some(method.name.id),
+                method.name.span,
+            );
         }
         for parameter in &parameters {
             let mutable = !matches!(parameter.ty, Type::Borrowed(_));
-            if let Some(ast_param) = method.parameters.iter().find(|ast_param| match ast_param {
-                MethodParameter::Value(value) => value.name.name == parameter.name,
-                MethodParameter::Receiver(_) => false,
-            }) {
-                let id = match ast_param {
-                    MethodParameter::Value(value) => value.name.id,
-                    MethodParameter::Receiver(receiver) => receiver.id,
-                };
+            let variable_id = method
+                .parameters
+                .iter()
+                .find_map(|ast_param| match ast_param {
+                    MethodParameter::Value(value) if value.name.name == parameter.name => {
+                        Some(value.name.id)
+                    }
+                    MethodParameter::Receiver(_) => None,
+                    _ => None,
+                });
+            if let Some(id) = variable_id {
                 self.program.binding_types.insert(id, parameter.ty.clone());
             }
             self.insert_local(
                 &parameter.name,
                 parameter.ty.clone(),
                 mutable,
+                variable_id,
                 parameter.span,
             );
         }
@@ -1152,7 +1102,13 @@ impl Checker<'_> {
                 self.program
                     .binding_types
                     .insert(remember.name.id, ty.clone());
-                self.insert_local(&remember.name.name, ty, true, remember.name.span);
+                self.insert_local(
+                    &remember.name.name,
+                    ty,
+                    true,
+                    Some(remember.name.id),
+                    remember.name.span,
+                );
                 true
             }
             StatementKind::Set(set) => {
@@ -1259,7 +1215,13 @@ impl Checker<'_> {
                         self.program
                             .binding_types
                             .insert(variable.id, Type::WholeNumber);
-                        self.insert_local(&variable.name, Type::WholeNumber, false, variable.span);
+                        self.insert_local(
+                            &variable.name,
+                            Type::WholeNumber,
+                            false,
+                            Some(variable.id),
+                            variable.span,
+                        );
                         None
                     }
                     RepeatClause::ForEach {
@@ -1272,6 +1234,17 @@ impl Checker<'_> {
                         let base = self.strip_all(&collection_ty);
                         let element = match &base {
                             Type::List(inner) | Type::Array(inner, _) => (**inner).clone(),
+                            Type::Map(_, _) => {
+                                self.error(
+                                    codes::INVALID_OPERATOR,
+                                    format!(
+                                        "cannot iterate over `{collection_ty}` with one variable; use `repeat for each key <key> and value <value> in ...`"
+                                    ),
+                                    collection.span,
+                                    "expected a list or array",
+                                );
+                                Type::Error
+                            }
                             _ => {
                                 self.error(
                                     codes::INVALID_OPERATOR,
@@ -1305,9 +1278,67 @@ impl Checker<'_> {
                             &variable.name,
                             variable_ty.clone(),
                             mutable,
+                            Some(variable.id),
                             variable.span,
                         );
                         Some(variable_ty)
+                    }
+                    RepeatClause::ForEachMap {
+                        key,
+                        changing_value,
+                        value,
+                        moving,
+                        collection,
+                    } => {
+                        let collection_ty = self.check_expr(collection, None);
+                        let base = self.strip_all(&collection_ty);
+                        let (key_element, value_element) = match &base {
+                            Type::Map(key_ty, value_ty) => {
+                                ((**key_ty).clone(), (**value_ty).clone())
+                            }
+                            _ => {
+                                self.error(
+                                    codes::INVALID_OPERATOR,
+                                    format!("cannot iterate over `{collection_ty}` as a map"),
+                                    collection.span,
+                                    "expected a map",
+                                );
+                                (Type::Error, Type::Error)
+                            }
+                        };
+                        if *changing_value && *moving {
+                            self.error(
+                                codes::INVALID_ARGUMENT,
+                                "a loop value cannot be both `changing` and `moving`".to_owned(),
+                                value.span,
+                                "conflicting loop modes",
+                            );
+                        }
+                        let key_ty = if *moving || self.is_copy(&key_element) {
+                            key_element
+                        } else {
+                            Type::Borrowed(Box::new(key_element))
+                        };
+                        let value_ty = if *changing_value {
+                            Type::Changing(Box::new(value_element))
+                        } else if *moving || self.is_copy(&value_element) {
+                            value_element
+                        } else {
+                            Type::Borrowed(Box::new(value_element))
+                        };
+                        self.program.binding_types.insert(key.id, key_ty.clone());
+                        self.program
+                            .binding_types
+                            .insert(value.id, value_ty.clone());
+                        self.insert_local(&key.name, key_ty, false, Some(key.id), key.span);
+                        self.insert_local(
+                            &value.name,
+                            value_ty,
+                            *changing_value,
+                            Some(value.id),
+                            value.span,
+                        );
+                        None
                     }
                     RepeatClause::While { condition } => {
                         let ty = self.check_expr(condition, Some(&Type::Truth));
@@ -1440,6 +1471,7 @@ impl Checker<'_> {
                     &attempt.handler.name,
                     failure_ty,
                     true,
+                    Some(attempt.handler.id),
                     attempt.handler.span,
                 );
                 let _ = self.check_block(&attempt.otherwise, expected_return);
@@ -1448,7 +1480,13 @@ impl Checker<'_> {
                     self.program
                         .binding_types
                         .insert(binding.id, success_ty.clone());
-                    self.insert_local(&binding.name, success_ty, false, binding.span);
+                    self.insert_local(
+                        &binding.name,
+                        success_ty,
+                        false,
+                        Some(binding.id),
+                        binding.span,
+                    );
                 }
                 true
             }
@@ -1669,7 +1707,7 @@ impl Checker<'_> {
                 self.record_expr(expression, ty)
             }
             ExpressionKind::Closure(closure) => {
-                let ty = self.check_closure(closure, expected, expression.span);
+                let ty = self.check_closure(closure, expected, expression.id, expression.span);
                 self.record_expr(expression, ty)
             }
             ExpressionKind::Some(inner) => {
@@ -1855,7 +1893,7 @@ impl Checker<'_> {
                 self.record_expr(expression, ty)
             }
             ExpressionKind::Field { receiver, field } => {
-                if let Some(ty) = self.try_resolve_path_value(expression) {
+                if let Some(ty) = self.try_resolve_path_value(expression, expected) {
                     let _ = field;
                     return self.record_expr(expression, ty);
                 }
@@ -2063,6 +2101,14 @@ impl Checker<'_> {
         let expected = expected.map(|ty| self.strip_view_type(ty));
         match expected {
             Some(Type::Map(key_ty, value_ty)) => {
+                if !self.implements_contract(&key_ty, "Hashable") {
+                    self.error(
+                        codes::BOUND_NOT_SATISFIED,
+                        format!("map key type `{key_ty}` does not implement `Hashable`"),
+                        span,
+                        "key is not Hashable",
+                    );
+                }
                 for entry in entries {
                     let key = self.check_expr(&entry.element, Some(&key_ty));
                     self.expect_type(&key_ty, &key, entry.element.span, "map key");
@@ -2181,8 +2227,19 @@ impl Checker<'_> {
                             );
                         }
                     }
+                    let inferred_key = key_ty.unwrap_or(Type::Error);
+                    if inferred_key != Type::Error
+                        && !self.implements_contract(&inferred_key, "Hashable")
+                    {
+                        self.error(
+                            codes::BOUND_NOT_SATISFIED,
+                            format!("map key type `{inferred_key}` does not implement `Hashable`"),
+                            span,
+                            "key is not Hashable",
+                        );
+                    }
                     Type::Map(
-                        Box::new(key_ty.unwrap_or(Type::Error)),
+                        Box::new(inferred_key),
                         Box::new(value_ty.unwrap_or(Type::Error)),
                     )
                 } else {
@@ -2207,12 +2264,366 @@ impl Checker<'_> {
         }
     }
 
+    fn closure_capture_names(&self, closure: &ast::ClosureExpression) -> Vec<(String, Span)> {
+        let mut bound = BTreeSet::new();
+        for parameter in &closure.parameters {
+            bound.insert(parameter.name.name.clone());
+        }
+        self.collect_bound_closure(closure, &mut bound);
+
+        let mut seen = BTreeSet::new();
+        let mut ordered = Vec::new();
+        match &closure.body {
+            ClosureBody::Expression(expression) => {
+                self.collect_referenced_expr(expression, &bound, &mut seen, &mut ordered)
+            }
+            ClosureBody::Block(block) => {
+                self.collect_referenced_block(block, &bound, &mut seen, &mut ordered)
+            }
+        }
+        ordered
+            .into_iter()
+            .filter(|(name, _)| self.local(name).is_some())
+            .collect()
+    }
+
+    fn collect_bound_closure(
+        &self,
+        closure: &ast::ClosureExpression,
+        bound: &mut BTreeSet<String>,
+    ) {
+        for parameter in &closure.parameters {
+            bound.insert(parameter.name.name.clone());
+        }
+        match &closure.body {
+            ClosureBody::Expression(expression) => self.collect_bound_expr(expression, bound),
+            ClosureBody::Block(block) => self.collect_bound_block(block, bound),
+        }
+    }
+
+    fn collect_bound_expr(&self, expression: &Expression, bound: &mut BTreeSet<String>) {
+        match &expression.kind {
+            ExpressionKind::Closure(closure) => self.collect_bound_closure(closure, bound),
+            ExpressionKind::Parenthesized(inner)
+            | ExpressionKind::Some(inner)
+            | ExpressionKind::Success(inner)
+            | ExpressionKind::Failure(inner)
+            | ExpressionKind::Boxed(inner)
+            | ExpressionKind::Unboxed(inner)
+            | ExpressionKind::Load { value: inner, .. }
+            | ExpressionKind::Convert { value: inner, .. } => self.collect_bound_expr(inner, bound),
+            ExpressionKind::Collection(entries) => {
+                for entry in entries {
+                    self.collect_bound_expr(&entry.element, bound);
+                    if let Some(value) = &entry.value {
+                        self.collect_bound_expr(value, bound);
+                    }
+                }
+            }
+            ExpressionKind::Call { callee, arguments } => {
+                self.collect_bound_expr(callee, bound);
+                for argument in arguments {
+                    self.collect_bound_expr(&argument.value, bound);
+                }
+            }
+            ExpressionKind::Unary { operand, .. } => self.collect_bound_expr(operand, bound),
+            ExpressionKind::Binary { left, right, .. } => {
+                self.collect_bound_expr(left, bound);
+                self.collect_bound_expr(right, bound);
+            }
+            ExpressionKind::Field { receiver, .. } | ExpressionKind::Index { receiver, .. } => {
+                self.collect_bound_expr(receiver, bound)
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_bound_block(&self, block: &Block, bound: &mut BTreeSet<String>) {
+        for statement in &block.statements {
+            match &statement.kind {
+                StatementKind::Remember(remember) => {
+                    bound.insert(remember.name.name.clone());
+                    self.collect_bound_expr(&remember.value, bound);
+                }
+                StatementKind::Show(expression)
+                | StatementKind::GiveBack(Some(expression))
+                | StatementKind::Expression(expression) => {
+                    self.collect_bound_expr(expression, bound)
+                }
+                StatementKind::Set(set) => self.collect_bound_expr(&set.value, bound),
+                StatementKind::When(when) => {
+                    for branch in &when.branches {
+                        self.collect_bound_expr(&branch.condition, bound);
+                        self.collect_bound_block(&branch.block, bound);
+                    }
+                }
+                StatementKind::Repeat(repeat) => self.collect_bound_repeat(repeat, bound),
+                StatementKind::Inspect(inspect) => {
+                    self.collect_bound_expr(&inspect.value, bound);
+                    for inspect_case in &inspect.cases {
+                        self.collect_bound_block(&inspect_case.block, bound);
+                    }
+                    if let Some(block) = &inspect.otherwise {
+                        self.collect_bound_block(block, bound);
+                    }
+                }
+                StatementKind::Attempt(attempt) => {
+                    self.collect_bound_expr(&attempt.value, bound);
+                    bound.insert(attempt.handler.name.clone());
+                    self.collect_bound_block(&attempt.otherwise, bound);
+                }
+                StatementKind::WithinScratch(block) | StatementKind::Unsafe(block) => {
+                    self.collect_bound_block(block, bound)
+                }
+                StatementKind::GiveBack(None)
+                | StatementKind::StopRepeating
+                | StatementKind::ContinueRepeating
+                | StatementKind::Store(_) => {}
+            }
+        }
+    }
+
+    fn collect_bound_repeat(&self, repeat: &ast::RepeatStatement, bound: &mut BTreeSet<String>) {
+        match &repeat.clause {
+            RepeatClause::While { condition } => {
+                self.collect_bound_expr(condition, bound);
+                self.collect_bound_block(&repeat.body, bound);
+            }
+            RepeatClause::Range { variable, from, to } => {
+                bound.insert(variable.name.clone());
+                self.collect_bound_expr(from, bound);
+                self.collect_bound_expr(to, bound);
+                self.collect_bound_block(&repeat.body, bound);
+            }
+            RepeatClause::ForEach {
+                variable,
+                changing,
+                collection,
+                ..
+            } => {
+                let _ = changing;
+                bound.insert(variable.name.clone());
+                self.collect_bound_expr(collection, bound);
+                self.collect_bound_block(&repeat.body, bound);
+            }
+            RepeatClause::ForEachMap {
+                key,
+                value,
+                changing_value,
+                collection,
+                ..
+            } => {
+                let _ = changing_value;
+                bound.insert(key.name.clone());
+                bound.insert(value.name.clone());
+                self.collect_bound_expr(collection, bound);
+                self.collect_bound_block(&repeat.body, bound);
+            }
+        }
+    }
+
+    fn collect_referenced_expr(
+        &self,
+        expression: &Expression,
+        bound: &BTreeSet<String>,
+        seen: &mut BTreeSet<String>,
+        ordered: &mut Vec<(String, Span)>,
+    ) {
+        match &expression.kind {
+            ExpressionKind::Identifier(identifier) => {
+                if !bound.contains(&identifier.name) && seen.insert(identifier.name.clone()) {
+                    ordered.push((identifier.name.clone(), identifier.span));
+                }
+            }
+            ExpressionKind::Parenthesized(inner)
+            | ExpressionKind::Some(inner)
+            | ExpressionKind::Success(inner)
+            | ExpressionKind::Failure(inner)
+            | ExpressionKind::Boxed(inner)
+            | ExpressionKind::Unboxed(inner)
+            | ExpressionKind::Load { value: inner, .. }
+            | ExpressionKind::Convert { value: inner, .. } => {
+                self.collect_referenced_expr(inner, bound, seen, ordered)
+            }
+            ExpressionKind::Collection(entries) => {
+                for entry in entries {
+                    self.collect_referenced_expr(&entry.element, bound, seen, ordered);
+                    if let Some(value) = &entry.value {
+                        self.collect_referenced_expr(value, bound, seen, ordered);
+                    }
+                }
+            }
+            ExpressionKind::Closure(closure) => {
+                let mut inner_bound = bound.clone();
+                for parameter in &closure.parameters {
+                    inner_bound.insert(parameter.name.name.clone());
+                }
+                match &closure.body {
+                    ClosureBody::Expression(inner) => {
+                        self.collect_referenced_expr(inner, &inner_bound, seen, ordered)
+                    }
+                    ClosureBody::Block(block) => {
+                        self.collect_referenced_block(block, &inner_bound, seen, ordered)
+                    }
+                }
+            }
+            ExpressionKind::Call { callee, arguments } => {
+                self.collect_referenced_expr(callee, bound, seen, ordered);
+                for argument in arguments {
+                    self.collect_referenced_expr(&argument.value, bound, seen, ordered);
+                }
+            }
+            ExpressionKind::Unary { operand, .. } => {
+                self.collect_referenced_expr(operand, bound, seen, ordered)
+            }
+            ExpressionKind::Binary { left, right, .. } => {
+                self.collect_referenced_expr(left, bound, seen, ordered);
+                self.collect_referenced_expr(right, bound, seen, ordered);
+            }
+            ExpressionKind::Field { receiver, .. } => {
+                self.collect_referenced_expr(receiver, bound, seen, ordered)
+            }
+            ExpressionKind::Index { receiver, index } => {
+                self.collect_referenced_expr(receiver, bound, seen, ordered);
+                self.collect_referenced_expr(index, bound, seen, ordered);
+            }
+            ExpressionKind::AddressOf(place) => {
+                self.collect_referenced_place(place, bound, seen, ordered)
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_referenced_place(
+        &self,
+        place: &Place,
+        bound: &BTreeSet<String>,
+        seen: &mut BTreeSet<String>,
+        ordered: &mut Vec<(String, Span)>,
+    ) {
+        match &place.kind {
+            PlaceKind::Identifier(identifier) => {
+                if !bound.contains(&identifier.name) && seen.insert(identifier.name.clone()) {
+                    ordered.push((identifier.name.clone(), identifier.span));
+                }
+            }
+            PlaceKind::Field { base, .. } => {
+                self.collect_referenced_place(base, bound, seen, ordered)
+            }
+            PlaceKind::Index { base, index } => {
+                self.collect_referenced_place(base, bound, seen, ordered);
+                self.collect_referenced_expr(index, bound, seen, ordered);
+            }
+            PlaceKind::This => {}
+            PlaceKind::Missing => {}
+        }
+    }
+
+    fn collect_referenced_block(
+        &self,
+        block: &Block,
+        bound: &BTreeSet<String>,
+        seen: &mut BTreeSet<String>,
+        ordered: &mut Vec<(String, Span)>,
+    ) {
+        for statement in &block.statements {
+            match &statement.kind {
+                StatementKind::Remember(remember) => {
+                    self.collect_referenced_expr(&remember.value, bound, seen, ordered)
+                }
+                StatementKind::Set(set) => {
+                    self.collect_referenced_place(&set.target, bound, seen, ordered);
+                    self.collect_referenced_expr(&set.value, bound, seen, ordered);
+                }
+                StatementKind::Show(expression)
+                | StatementKind::Expression(expression)
+                | StatementKind::GiveBack(Some(expression)) => {
+                    self.collect_referenced_expr(expression, bound, seen, ordered)
+                }
+                StatementKind::When(when) => {
+                    for branch in &when.branches {
+                        self.collect_referenced_expr(&branch.condition, bound, seen, ordered);
+                        self.collect_referenced_block(&branch.block, bound, seen, ordered);
+                    }
+                }
+                StatementKind::Repeat(repeat) => match &repeat.clause {
+                    RepeatClause::While { condition } => {
+                        self.collect_referenced_expr(condition, bound, seen, ordered);
+                        self.collect_referenced_block(&repeat.body, bound, seen, ordered);
+                    }
+                    RepeatClause::Range { from, to, .. } => {
+                        self.collect_referenced_expr(from, bound, seen, ordered);
+                        self.collect_referenced_expr(to, bound, seen, ordered);
+                        self.collect_referenced_block(&repeat.body, bound, seen, ordered);
+                    }
+                    RepeatClause::ForEach { collection, .. }
+                    | RepeatClause::ForEachMap { collection, .. } => {
+                        self.collect_referenced_expr(collection, bound, seen, ordered);
+                        self.collect_referenced_block(&repeat.body, bound, seen, ordered);
+                    }
+                },
+                StatementKind::Inspect(inspect) => {
+                    self.collect_referenced_expr(&inspect.value, bound, seen, ordered);
+                    for inspect_case in &inspect.cases {
+                        self.collect_referenced_block(&inspect_case.block, bound, seen, ordered);
+                    }
+                    if let Some(block) = &inspect.otherwise {
+                        self.collect_referenced_block(block, bound, seen, ordered);
+                    }
+                }
+                StatementKind::Attempt(attempt) => {
+                    self.collect_referenced_expr(&attempt.value, bound, seen, ordered);
+                    self.collect_referenced_block(&attempt.otherwise, bound, seen, ordered);
+                }
+                StatementKind::WithinScratch(block) | StatementKind::Unsafe(block) => {
+                    self.collect_referenced_block(block, bound, seen, ordered)
+                }
+                StatementKind::GiveBack(None)
+                | StatementKind::StopRepeating
+                | StatementKind::ContinueRepeating
+                | StatementKind::Store(_) => {}
+            }
+        }
+    }
+
     fn check_closure(
         &mut self,
         closure: &ast::ClosureExpression,
         expected: Option<&Type>,
+        expression_id: NodeId,
         span: sushi_source::Span,
     ) -> Type {
+        let capture_names = self.closure_capture_names(closure);
+        let mut captures = Vec::new();
+        for (name, capture_span) in &capture_names {
+            if let Some(local) = self.local(name) {
+                if matches!(local.ty, Type::Borrowed(_) | Type::Changing(_)) {
+                    self.error(
+                        codes::INVALID_BORROW_ESCAPE,
+                        format!("closure cannot capture borrowed view `{name}` by value"),
+                        *capture_span,
+                        "borrowed value cannot be captured",
+                    );
+                    continue;
+                }
+                let variable_id = local.variable_id.unwrap_or(expression_id);
+                let ownership = if self.is_copy(&local.ty) {
+                    CaptureOwnership::Copy
+                } else {
+                    CaptureOwnership::Owned
+                };
+                let field_index = captures.len();
+                captures.push(ClosureCapture {
+                    variable: VariableId(variable_id),
+                    name: name.clone(),
+                    ty: local.ty.clone(),
+                    span: *capture_span,
+                    mode: CaptureMode::ByValue,
+                    ownership,
+                    field_index,
+                });
+            }
+        }
         let expected_fn = expected
             .map(|ty| self.strip_view_type(ty))
             .and_then(|ty| match ty {
@@ -2249,7 +2660,13 @@ impl Checker<'_> {
             self.program
                 .binding_types
                 .insert(parameter.name.id, ty.clone());
-            self.insert_local(&parameter.name.name, ty.clone(), mutable, parameter.span);
+            self.insert_local(
+                &parameter.name.name,
+                ty.clone(),
+                mutable,
+                Some(parameter.name.id),
+                parameter.span,
+            );
             parameter_types.push(ty);
         }
         if let Some((expected_params, _)) = &expected_fn {
@@ -2333,6 +2750,39 @@ impl Checker<'_> {
         if let Some(expected) = expected {
             unifier.unify(expected, &ty, span, &mut self.program.diagnostics);
         }
+        let closure_id = ClosureId(expression_id);
+        let fields = captures
+            .iter()
+            .map(|capture| EnvironmentField {
+                variable: capture.variable,
+                name: capture.name.clone(),
+                ty: capture.ty.clone(),
+                ownership: capture.ownership,
+                field_index: capture.field_index,
+            })
+            .collect();
+        let substitutions = self
+            .generics
+            .iter()
+            .map(|(name, _)| (name.clone(), Type::Parameter(name.clone())))
+            .collect();
+        let environment = ClosureEnvironmentDescriptor {
+            closure_id,
+            fields,
+            substitutions,
+        };
+        self.program
+            .closure_environments
+            .insert(closure_id, environment.clone());
+        self.program.closure_captures.insert(closure_id, captures);
+        self.program.closure_types.insert(
+            closure_id,
+            ClosureTypeInfo {
+                closure_id,
+                signature: ty.clone(),
+                environment,
+            },
+        );
         ty
     }
 
@@ -2438,6 +2888,8 @@ impl Checker<'_> {
                         };
                         if let Some(implementation) = self.find_implementation(contract, &left) {
                             implementation.target
+                        } else if self.implements_contract(&left, contract) {
+                            left
                         } else {
                             self.error(
                                 codes::INVALID_OPERATOR,
@@ -2494,7 +2946,11 @@ impl Checker<'_> {
         }
     }
 
-    fn try_resolve_path_value(&mut self, expression: &Expression) -> Option<Type> {
+    fn try_resolve_path_value(
+        &mut self,
+        expression: &Expression,
+        expected: Option<&Type>,
+    ) -> Option<Type> {
         let (root, segments) = self.try_resolve_path_segments(expression)?;
         if self.local(&root.name).is_some() {
             return None;
@@ -2563,15 +3019,8 @@ impl Checker<'_> {
                     case: case_name.clone(),
                 },
             );
-            let arguments = choice
-                .generics
-                .iter()
-                .map(|_| self.fresh())
-                .collect::<Vec<_>>();
-            return Some(Type::Named {
-                name: choice.canonical.clone(),
-                arguments,
-            });
+            let result = self.instantiate_payload_free_choice_case(&choice, expression, expected);
+            return Some(result);
         }
         // Imported choice case like `geo.Shape.circle`.
         if segments.len() == 2 {
@@ -2582,16 +3031,75 @@ impl Checker<'_> {
             if !case.fields.is_empty() {
                 return None;
             }
-            return Some(Type::Named {
-                name: choice.canonical.clone(),
-                arguments: self.fresh_many(choice.generics.len()),
-            });
+            let result = self.instantiate_payload_free_choice_case(&choice, expression, expected);
+            return Some(result);
         }
         None
     }
 
-    fn fresh_many(&mut self, count: usize) -> Vec<Type> {
-        (0..count).map(|_| self.fresh()).collect()
+    /// Instantiates a generic choice case used as a payload-free value (for
+    /// example `Tree.leaf`) using the expected type when one is available.
+    fn instantiate_payload_free_choice_case(
+        &mut self,
+        choice: &ChoiceInfo,
+        expression: &Expression,
+        expected: Option<&Type>,
+    ) -> Type {
+        let mut unifier = Unifier::default();
+        let arguments: Vec<Type> = (0..choice.generics.len()).map(|_| self.fresh()).collect();
+        if let Some(expected) = expected {
+            let expected = self.strip_view_type(expected);
+            if let Type::Named {
+                name,
+                arguments: expected_arguments,
+            } = expected
+            {
+                if name == choice.canonical && expected_arguments.len() == arguments.len() {
+                    for (variable, argument) in arguments.iter().zip(expected_arguments.iter()) {
+                        unifier.unify(
+                            variable,
+                            argument,
+                            expression.span,
+                            &mut self.program.diagnostics,
+                        );
+                    }
+                }
+            }
+        }
+        let arguments: Vec<Type> = arguments
+            .iter()
+            .map(|argument| unifier.resolve(argument))
+            .collect();
+        if arguments.iter().any(Type::has_variable) {
+            self.error(
+                codes::UNRESOLVED_TYPE_VARIABLE,
+                format!("cannot infer type arguments for choice `{}`", choice.name),
+                expression.span,
+                "add a type annotation",
+            );
+        }
+        for (generic, argument_ty) in choice.generics.iter().zip(arguments.iter()) {
+            if argument_ty.has_variable() {
+                continue;
+            }
+            for bound in &generic.bounds {
+                let canonical = self.resolve_bound_name(bound);
+                if let Some(canonical) = canonical {
+                    if !self.implements_contract(argument_ty, &canonical) {
+                        self.error(
+                            codes::BOUND_NOT_SATISFIED,
+                            format!("type `{argument_ty}` does not implement bound `{bound}`"),
+                            expression.span,
+                            "bound not satisfied",
+                        );
+                    }
+                }
+            }
+        }
+        Type::Named {
+            name: choice.canonical.clone(),
+            arguments,
+        }
     }
 
     fn field_type(&mut self, receiver_ty: &Type, field: &str, _span: sushi_source::Span) -> Type {
@@ -2944,7 +3452,13 @@ impl Checker<'_> {
                     );
                 }
                 self.program.binding_types.insert(identifier.id, ty.clone());
-                self.insert_local(&identifier.name, ty.clone(), false, identifier.span);
+                self.insert_local(
+                    &identifier.name,
+                    ty.clone(),
+                    false,
+                    Some(identifier.id),
+                    identifier.span,
+                );
                 self.program.resolutions.insert(
                     identifier.id,
                     ResolvedName::Local {
@@ -3885,6 +4399,24 @@ impl Checker<'_> {
                 "add a type annotation",
             );
         }
+        for (generic, argument_ty) in structure.generics.iter().zip(type_arguments.iter()) {
+            if argument_ty.has_variable() {
+                continue;
+            }
+            for bound in &generic.bounds {
+                let canonical = self.resolve_bound_name(bound);
+                if let Some(canonical) = canonical {
+                    if !self.implements_contract(argument_ty, &canonical) {
+                        self.error(
+                            codes::BOUND_NOT_SATISFIED,
+                            format!("type `{argument_ty}` does not implement bound `{bound}`"),
+                            call_expr.span,
+                            "bound not satisfied",
+                        );
+                    }
+                }
+            }
+        }
         self.program.calls.insert(
             call_expr.id,
             ResolvedCall::Structure {
@@ -3984,6 +4516,24 @@ impl Checker<'_> {
                 "add a type annotation",
             );
         }
+        for (generic, argument_ty) in choice.generics.iter().zip(type_arguments.iter()) {
+            if argument_ty.has_variable() {
+                continue;
+            }
+            for bound in &generic.bounds {
+                let canonical = self.resolve_bound_name(bound);
+                if let Some(canonical) = canonical {
+                    if !self.implements_contract(argument_ty, &canonical) {
+                        self.error(
+                            codes::BOUND_NOT_SATISFIED,
+                            format!("type `{argument_ty}` does not implement bound `{bound}`"),
+                            call_expr.span,
+                            "bound not satisfied",
+                        );
+                    }
+                }
+            }
+        }
         self.program.calls.insert(
             call_expr.id,
             ResolvedCall::ChoiceCase {
@@ -4005,12 +4555,21 @@ impl Checker<'_> {
         let expected_base = expected.map(|ty| self.strip_view_type(ty));
         let result = match name {
             "new_list" => {
-                if !arguments.is_empty() {
+                if arguments.len() > 1 {
                     self.error(
                         codes::WRONG_ARGUMENT_COUNT,
-                        "`new_list()` takes no arguments".to_owned(),
+                        "`new_list` accepts at most one initial-capacity argument".to_owned(),
                         call_expr.span,
                         "unexpected arguments",
+                    );
+                }
+                if let Some(argument) = arguments.first() {
+                    let capacity_ty = self.check_expr(&argument.value, Some(&Type::NaturalNumber));
+                    self.expect_type(
+                        &Type::NaturalNumber,
+                        &capacity_ty,
+                        argument.value.span,
+                        "list initial capacity",
                     );
                 }
                 match expected_base {
@@ -4018,7 +4577,7 @@ impl Checker<'_> {
                     _ => {
                         self.error(
                             codes::UNRESOLVED_TYPE_VARIABLE,
-                            "`new_list()` requires an expected `list of T` type".to_owned(),
+                            "`new_list` requires an expected `list of T` type".to_owned(),
                             call_expr.span,
                             "add a type annotation",
                         );
@@ -4204,6 +4763,7 @@ impl Checker<'_> {
                     expected,
                     &[
                         ("length", vec![], Type::NaturalNumber, false),
+                        ("capacity", vec![], Type::NaturalNumber, false),
                         ("is_empty", vec![], Type::Truth, false),
                         (
                             "push",
@@ -4215,7 +4775,7 @@ impl Checker<'_> {
                         (
                             "get",
                             vec![Type::WholeNumber],
-                            Type::Option(element.clone()),
+                            Type::Option(Box::new(Type::Borrowed(element.clone()))),
                             false,
                         ),
                         (
@@ -4248,7 +4808,7 @@ impl Checker<'_> {
                         (
                             "get",
                             vec![Type::WholeNumber],
-                            Type::Option(element.clone()),
+                            Type::Option(Box::new(Type::Borrowed(element.clone()))),
                             false,
                         ),
                     ],
@@ -4274,7 +4834,7 @@ impl Checker<'_> {
                         (
                             "get",
                             vec![key.clone().as_ref().clone()],
-                            Type::Option(value.clone()),
+                            Type::Option(Box::new(Type::Borrowed(value.clone()))),
                             false,
                         ),
                         (
