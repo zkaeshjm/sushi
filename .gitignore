@@ -28,3 +28,6 @@
 /coverage/
 *.profraw
 *.profdata
+
+# Generated code-intelligence index (tool noise)
+.codegraph/

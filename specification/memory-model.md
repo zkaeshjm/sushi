@@ -50,6 +50,18 @@ Zero-sized types occupy no storage; references/borrows to them are still non-nul
 valid references and may share a dangling-but-aligned sentinel that is never
 dereferenced for reads/writes. `box` and `shared` allocations are always non-null.
 
+### Native Text representation
+
+In the current native runtime ABI, a Text handle points to an 8-byte-aligned object
+whose first word is a tagged UTF-8 byte length and whose payload begins at offset 8.
+The high bit marks an immortal static literal; the remaining bits encode the byte
+length. Dynamic Text owns an allocation of exactly `8 + length` bytes and has no
+NUL terminator. Embedded NUL bytes are ordinary payload. Runtime-created Text is
+valid UTF-8; invalid byte input is rejected. This layout is a compiler/runtime ABI
+detail, not a promise that every future backend uses the same object representation.
+Text is non-Copy: clone allocates and copies the payload, move transfers ownership,
+and drop skips static literals or deallocates the unique dynamic object.
+
 ## 3. Allocation and failure
 
 - Global heap allocation uses the system allocator or a runtime allocator built on it.

@@ -41,6 +41,10 @@ there is no user-defined copy operation. Explicit duplication of non-Copy values
 `clone(x)` (requires `Cloneable`) and is a normal function call with its own
 allocation/copy semantics.
 
+`text` is non-Copy. Moving it transfers its owned handle; `clone(text)` creates an
+independent owned copy of the complete UTF-8 byte sequence. A borrow of Text does not
+transfer ownership and must not be destroyed by the borrower.
+
 ### 1.2 Moves
 
 Moving transfers ownership from the source place to the destination with no runtime

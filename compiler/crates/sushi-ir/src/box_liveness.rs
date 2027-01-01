@@ -129,6 +129,9 @@ fn build_types(function: &Function) -> BTreeMap<ValueId, Type> {
                 Instruction::ConstText { dest, .. } => {
                     types.insert(*dest, Type::Text);
                 }
+                Instruction::TextClone { dest, .. } => {
+                    types.insert(*dest, Type::Text);
+                }
                 Instruction::ConstDecimal { dest, .. } => {
                     types.insert(*dest, Type::Decimal);
                 }

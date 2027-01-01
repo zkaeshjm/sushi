@@ -4,7 +4,37 @@ All notable changes to the Sushi language project are recorded here. The project
 follows a milestone-based pre-1.0 process; the language version is `0.1-draft` until the
 Phase 1 specification is ratified.
 
-## [Unreleased] — Partial native LLVM closure lowering (Milestone 19.5)
+## [Unreleased] — Length-aware native Text (Milestone 20, partial)
+
+### Added
+
+- Replaced C-string Text handling with an opaque pointer to an 8-byte tagged-length
+  header and UTF-8 payload. Static LLVM literals are immortal; dynamic Text is
+  uniquely owned and has no NUL terminator.
+- Added length-aware runtime construction, validation, clone/drop, byte length,
+  comparison, hashing, concatenation and display; added SIR `TextClone`/`TextDrop`
+  with Text-aware lowerer cleanup and collection clone/drop callbacks.
+- Added deep cloning for the built-in `Problem` value, whose message is Text, and
+  focused runtime, verifier and driver LLVM-text tests for embedded NUL, clone/drop,
+  collections, temporaries, closure captures and early-return cleanup.
+- Documented the Text ABI and ownership contract in the specification and compiler
+  architecture.
+
+### Limitations
+
+- No native Text executable has been verified and M20 remains partial until its
+  required native test and complete validation gates pass.
+- Formatting and strict affected-crate Clippy pass. Focused runtime, SIR, LLVM IR,
+  lowerer compilation and driver tests pass. The LLVM 18.1.3 standalone tools
+  (`llc-18`/`opt-18`) were subsequently installed, so the earlier
+  environment-blocked native failures no longer apply. The workspace now reports
+  only **2** failures, both in `sushi-driver/tests/native.rs` map tests failing at
+  SIR verification with `duplicate or invalid TextDrop of value %vN` — an M20
+  text-runtime defect (not a missing-`llc` or closure issue).
+- Deep clones of unsupported non-Copy collection element/key/value types and
+  explicit foreign C-string interop remain outside this implementation.
+
+## [Unreleased] — Native LLVM closure lowering, natively verified (Milestone 19.5)
 
 ### Added
 
@@ -20,10 +50,33 @@ Phase 1 specification is ratified.
   function-typed parameters, structural captures and unsupported lifetime cases
   produce explicit compiler diagnostics instead of dangling stack environments.
 - **Tests.**
-  Closure driver tests now assert native LLVM emission for Copy/Move captures and
-  explicit rejection of escaping function-typed closure lifetimes. The native
-  execution test is ignored until LLVM 18 `llc` is available, so emitted LLVM has
-  not been natively verified.
+  Closure driver tests assert native LLVM emission for Copy/Move captures and
+  explicit rejection of escaping function-typed closure lifetimes. Focused SIR and
+  LLVM tests cover complete initialization, invalid/double drops, zero-sized capture
+  initialization/effects and cleanup, reverse field order, all four environment
+  destruction paths, and deallocation after field cleanup. Native execution tests
+  now build and run the emitted executables under `llc-18` and assert runtime
+  output (reverse-order `19 10 9`, branch/early-return cleanup, nested `3 / clean
+  nested`, copy `7 9`, zero-sized destructor once).
+
+### Fixed (found in the M19.5 audit)
+
+- **Closure drop temp-naming (`sushi-llvm`).** A closure drop is emitted once per
+  CFG exit path; its function-scoped SSA temps were named only by value id, so two
+  exit blocks defining the same drop produced `multiple definition of local
+  value` under `llc`. Fixed with a per-emission-site monotonic counter
+  (`Emitter::next_drop_site`) folded into every drop-site temp.
+- **Code-pointer temp collision (`sushi-llvm`).** `ClosureConstruct`,
+  `ClosureInvoke`, and `FunctionValueFromPointer` all derived the code temp as
+  `%v{n}_code`; invoking a just-constructed closure redefined it and collided.
+  Fixed with distinct suffixes (`_cc_code`, `_ci_code`/`_ci_env`, `_fvp_code`).
+
+### Native execution (verified)
+
+- The environment now has the LLVM 18.1.3 standalone tools (`llc-18`, `opt-18`)
+  in addition to the shared library, the Sushi runtime archive, and `cc`. The
+  driver `build_file` path and `sushi-llvm` native helpers locate `llc` at
+  `/usr/lib/llvm-18/bin/llc`, link with `cc`, and run the executables.
 
 ### Known limits
 
@@ -31,13 +84,16 @@ Phase 1 specification is ratified.
   must add definite escape analysis.
 - Structural function captures remain rejected by `E0320`; concrete closure slots
   cannot currently be captured into another environment.
-- Per-cleanable-field helpers emit cleanup in reverse environment-field order, but
-  SIR has no per-field initialized/moved state. Exact-once destruction after
-  partial initialization is therefore unproven. Direct owned-value moves of
-  non-Copy captures requiring cleanup and nested Move captures are rejected because
-  the environment has no moved-field state.
-- LLVM 18 `llc` was unavailable in this verification environment, so native
-  closure execution was not run; independent compiler tests passed.
+- Per-cleanable-field helpers emit cleanup in reverse environment-field order.
+  The SIR verifier requires all fields initialized before finish/drop and rejects
+  duplicate drops and operations on moved fields. There are no runtime per-field
+  flags or recoverable partial-initialization cleanup; unsupported owned-value
+  moves requiring cleanup and nested Move captures remain rejected.
+- A conditional/branch *moved* closure surfaces an internal SIR verifier error
+  rather than a clean source diagnostic; it is outside the supported set and
+  deferred with M19.6 CFG data-flow work.
+- `llvm-config`/`clang` remain unavailable and are not required by the test
+  pipeline (which invokes `llc`/`opt` directly and links with `cc`).
 
 ## [Unreleased] — Typed SIR closure operations, lowering and verification (Milestone 19.4)
 

@@ -366,7 +366,7 @@ pub fn lower_module_with_closures(
         functions.push(lowerer.builder.finish());
     }
     let (callback_types, map_key_types) = collect_collection_callback_types(interface, &functions);
-    for ty in callback_types {
+    for ty in callback_types.iter().cloned() {
         let callback = collection_drop_callback_symbol(&ty);
         let mut lowerer = Lowerer::new(
             interface,
@@ -389,6 +389,54 @@ pub fn lower_module_with_closures(
             });
             lowerer.emit_cleanup_complete(value, &ty)?;
         }
+        lowerer.builder.terminate(Terminator::Return(None));
+        functions.push(lowerer.builder.finish());
+    }
+    for ty in callback_types.iter().cloned() {
+        let callback = collection_clone_callback_symbol(&ty);
+        let mut lowerer = Lowerer::new(
+            interface,
+            typed,
+            mono,
+            &constants,
+            closures,
+            &mut pending_closures,
+            &callback,
+            &Type::Nothing,
+            Vec::new(),
+        );
+        if ty != Type::Text && !lowerer.is_copy(&ty) {
+            continue;
+        }
+        let pointer_ty = Type::RawPointer(Box::new(ty.clone()));
+        let source_pointer = lowerer.builder.parameter(pointer_ty.clone());
+        let destination_pointer = lowerer.builder.parameter(pointer_ty);
+        if ty == Type::Nothing {
+            lowerer.builder.terminate(Terminator::Return(None));
+            functions.push(lowerer.builder.finish());
+            continue;
+        }
+        let source = lowerer.fresh();
+        lowerer.builder.emit(Instruction::Load {
+            dest: source,
+            pointer: source_pointer,
+        });
+        let cloned = lowerer.fresh();
+        if ty == Type::Text {
+            lowerer.builder.emit(Instruction::TextClone {
+                dest: cloned,
+                source,
+            });
+        } else {
+            lowerer.builder.emit(Instruction::Copy {
+                dest: cloned,
+                source,
+            });
+        }
+        lowerer.builder.emit(Instruction::Store {
+            pointer: destination_pointer,
+            value: cloned,
+        });
         lowerer.builder.terminate(Terminator::Return(None));
         functions.push(lowerer.builder.finish());
     }
@@ -533,6 +581,14 @@ fn collection_drop_callback_symbol(ty: &Type) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     format!("__sushi_collection_drop_{encoded}")
+}
+
+fn collection_clone_callback_symbol(ty: &Type) -> String {
+    let encoded: String = format!("{ty:?}")
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("__sushi_collection_clone_{encoded}")
 }
 
 fn map_hash_callback_symbol(ty: &Type) -> String {
@@ -791,7 +847,7 @@ fn lower_struct_generics(interface: &ModuleInterface) -> BTreeMap<String, Vec<St
 }
 
 fn lower_structs(interface: &ModuleInterface) -> BTreeMap<String, Vec<Type>> {
-    interface
+    let mut structures: BTreeMap<String, Vec<Type>> = interface
         .structures
         .values()
         .map(|structure| {
@@ -804,7 +860,16 @@ fn lower_structs(interface: &ModuleInterface) -> BTreeMap<String, Vec<Type>> {
                     .collect(),
             )
         })
-        .collect()
+        .collect();
+    for structure in sushi_hir::interface::prelude_interface()
+        .structures
+        .into_values()
+    {
+        structures
+            .entry(structure.canonical)
+            .or_insert_with(|| structure.fields.into_iter().map(|field| field.ty).collect());
+    }
+    structures
 }
 
 fn impl_symbol(contract: &str, target: &Type, method: &str) -> String {
@@ -1025,6 +1090,8 @@ struct Lowerer<'a> {
     captures: BTreeMap<String, CaptureBinding>,
     /// Hidden environment SSA parameter and identity for closure bodies.
     closure_environment: Option<(String, ValueId)>,
+    text_expression_depth: usize,
+    text_temporaries: Vec<ValueId>,
 }
 
 fn strip_views_cleanup(ty: &Type) -> Type {
@@ -1041,7 +1108,13 @@ fn structure_fields_cleanup(interface: &ModuleInterface, ty: &Type) -> Option<Ve
     let structure = interface
         .structures
         .values()
-        .find(|structure| structure.canonical == name)?;
+        .find(|structure| structure.canonical == name)
+        .cloned()
+        .or_else(|| {
+            sushi_hir::interface::prelude_interface()
+                .structures
+                .remove(&name)
+        })?;
     let substitutions: Vec<(String, Type)> = structure
         .generics
         .iter()
@@ -1109,7 +1182,10 @@ fn type_needs_cleanup_cleanup(interface: &ModuleInterface, ty: &Type, depth: u32
         return false;
     }
     let base = strip_views_cleanup(ty);
-    if matches!(base, Type::Boxed(_) | Type::List(_) | Type::Map(_, _)) {
+    if matches!(
+        base,
+        Type::Text | Type::Boxed(_) | Type::List(_) | Type::Map(_, _)
+    ) {
         return true;
     }
     if find_cleanup_impl(interface, &base).is_some() {
@@ -1208,6 +1284,10 @@ fn emit_cleanup_glue_body(
     ty: &Type,
 ) -> Result<(), String> {
     let base = strip_views_cleanup(ty);
+    if base == Type::Text {
+        builder.emit(Instruction::TextDrop { value });
+        return Ok(());
+    }
     if let Type::Boxed(inner) = &base {
         let inner_value = builder.fresh_value();
         builder.emit(Instruction::Load {
@@ -1363,6 +1443,8 @@ impl<'a> Lowerer<'a> {
             function_slots: BTreeSet::new(),
             captures: BTreeMap::new(),
             closure_environment: None,
+            text_expression_depth: 0,
+            text_temporaries: Vec::new(),
         }
     }
 
@@ -1417,11 +1499,120 @@ impl<'a> Lowerer<'a> {
             function_slots: BTreeSet::new(),
             captures,
             closure_environment: Some((environment_id.to_owned(), environment_parameter)),
+            text_expression_depth: 0,
+            text_temporaries: Vec::new(),
         }
     }
 
     fn fresh(&mut self) -> ValueId {
         self.builder.fresh_value()
+    }
+
+    fn register_text_temporary(&mut self, value: ValueId) {
+        self.text_temporaries.push(value);
+    }
+
+    fn take_text_temporary(&mut self, value: ValueId) -> bool {
+        let Some(index) = self
+            .text_temporaries
+            .iter()
+            .rposition(|temporary| *temporary == value)
+        else {
+            return false;
+        };
+        self.text_temporaries.remove(index);
+        true
+    }
+
+    fn clone_problem_into(
+        &mut self,
+        source: ValueId,
+        destination: ValueId,
+        ty: &Type,
+    ) -> Result<(), String> {
+        let fields = self
+            .structure_fields(ty)
+            .ok_or_else(|| "Problem has no native structure layout".to_owned())?;
+        let source_slot = self.fresh();
+        self.builder.emit(Instruction::Alloca {
+            dest: source_slot,
+            ty: ty.clone(),
+        });
+        self.builder.emit(Instruction::Store {
+            pointer: source_slot,
+            value: source,
+        });
+        let destination_slot = self.fresh();
+        self.builder.emit(Instruction::Alloca {
+            dest: destination_slot,
+            ty: ty.clone(),
+        });
+        for (index, (_, field_ty)) in fields.iter().enumerate() {
+            if *field_ty == Type::Nothing {
+                continue;
+            }
+            let source_pointer = self.fresh();
+            self.builder.emit(Instruction::FieldPtr {
+                dest: source_pointer,
+                base: source_slot,
+                index: index as u32,
+                field_ty: field_ty.clone(),
+            });
+            let field_value = self.fresh();
+            self.builder.emit(Instruction::Load {
+                dest: field_value,
+                pointer: source_pointer,
+            });
+            let cloned = self.fresh();
+            if *field_ty == Type::Text {
+                self.builder.emit(Instruction::TextClone {
+                    dest: cloned,
+                    source: field_value,
+                });
+            } else if self.is_copy(field_ty) {
+                self.builder.emit(Instruction::Copy {
+                    dest: cloned,
+                    source: field_value,
+                });
+            } else {
+                return Err(format!(
+                    "native deep clone is not yet supported for Problem field `{field_ty}`"
+                ));
+            }
+            let destination_pointer = self.fresh();
+            self.builder.emit(Instruction::FieldPtr {
+                dest: destination_pointer,
+                base: destination_slot,
+                index: index as u32,
+                field_ty: field_ty.clone(),
+            });
+            self.builder.emit(Instruction::Store {
+                pointer: destination_pointer,
+                value: cloned,
+            });
+        }
+        self.builder.emit(Instruction::Load {
+            dest: destination,
+            pointer: destination_slot,
+        });
+        Ok(())
+    }
+
+    fn drop_text_temporaries_except(&mut self, keep: Option<ValueId>) {
+        let temporaries = std::mem::take(&mut self.text_temporaries);
+        let mut retained = false;
+        for temporary in temporaries.into_iter().rev() {
+            if Some(temporary) == keep {
+                retained = true;
+            } else {
+                self.builder
+                    .emit(Instruction::TextDrop { value: temporary });
+            }
+        }
+        if retained {
+            self.text_temporaries
+                .push(keep.expect("retained Text temporary"));
+        }
     }
 
     fn lower_closure_body(
@@ -1746,6 +1937,11 @@ impl<'a> Lowerer<'a> {
             .values()
             .find(|structure| structure.canonical == name)
             .cloned()
+            .or_else(|| {
+                sushi_hir::interface::prelude_interface()
+                    .structures
+                    .remove(&name)
+            })
     }
 
     fn find_impl(&self, contract: &str, ty: &Type) -> Option<ImplementationInfo> {
@@ -1811,14 +2007,16 @@ impl<'a> Lowerer<'a> {
                             value,
                             target: Type::Text,
                         });
+                        self.register_text_temporary(dest);
                         Ok(Some(dest))
                     }
                     Type::Text => {
                         let dest = self.fresh();
-                        self.builder.emit(Instruction::Copy {
+                        self.builder.emit(Instruction::TextClone {
                             dest,
                             source: value,
                         });
+                        self.register_text_temporary(dest);
                         Ok(Some(dest))
                     }
                     _ => Ok(None),
@@ -1828,18 +2026,24 @@ impl<'a> Lowerer<'a> {
                 if !arguments.is_empty() {
                     return Ok(None);
                 }
-                let cloneable = *base == Type::Text
-                    || self.is_copy(base)
-                    || matches!(base, Type::Named { name, .. } if name == "Problem");
+                let cloneable = *base == Type::Text || self.is_copy(base);
                 if !cloneable {
                     return Ok(None);
                 }
                 let value = self.lower_view_value(receiver_expr, false, tokens)?;
                 let dest = self.fresh();
-                self.builder.emit(Instruction::Copy {
-                    dest,
-                    source: value,
-                });
+                if *base == Type::Text {
+                    self.builder.emit(Instruction::TextClone {
+                        dest,
+                        source: value,
+                    });
+                    self.register_text_temporary(dest);
+                } else {
+                    self.builder.emit(Instruction::Copy {
+                        dest,
+                        source: value,
+                    });
+                }
                 Ok(Some(dest))
             }
             "equals" | "add" | "subtract" | "multiply" | "divide" | "remainder" => {
@@ -1938,14 +2142,10 @@ impl<'a> Lowerer<'a> {
     }
 
     fn structure_fields(&self, ty: &Type) -> Option<Vec<(String, Type)>> {
-        let Type::Named { name, arguments } = self.strip_views(ty) else {
+        let Type::Named { arguments, .. } = self.strip_views(ty) else {
             return None;
         };
-        let structure = self
-            .interface
-            .structures
-            .values()
-            .find(|structure| structure.canonical == name)?;
+        let structure = self.find_structure(ty)?;
         let substitutions: Vec<(String, Type)> = structure
             .generics
             .iter()
@@ -2059,7 +2259,10 @@ impl<'a> Lowerer<'a> {
             return false;
         }
         let base = self.strip_views(ty);
-        if matches!(base, Type::Boxed(_) | Type::List(_) | Type::Map(_, _)) {
+        if matches!(
+            base,
+            Type::Text | Type::Boxed(_) | Type::List(_) | Type::Map(_, _)
+        ) {
             return true;
         }
         if self.find_impl("Cleanup", &base).is_some() {
@@ -2087,7 +2290,10 @@ impl<'a> Lowerer<'a> {
         out: &mut Vec<(Vec<String>, Type)>,
     ) {
         let base = self.strip_views(ty);
-        if matches!(base, Type::Boxed(_) | Type::List(_) | Type::Map(_, _)) {
+        if matches!(
+            base,
+            Type::Text | Type::Boxed(_) | Type::List(_) | Type::Map(_, _)
+        ) {
             out.push((path.clone(), base));
             return;
         }
@@ -2350,6 +2556,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn emit_drop_all_scopes(&mut self) {
+        self.drop_text_temporaries_except(None);
         let count = self.scopes.len();
         for scope_index in (0..count).rev() {
             self.emit_drop_scope(scope_index);
@@ -2802,6 +3009,7 @@ impl<'a> Lowerer<'a> {
                         arguments: vec![text],
                         result: Type::Nothing,
                     });
+                    self.builder.emit(Instruction::TextDrop { value: text });
                     return Ok(true);
                 }
                 let (callee, argument) = match base {
@@ -2832,6 +3040,9 @@ impl<'a> Lowerer<'a> {
                     arguments: vec![argument],
                     result: Type::Nothing,
                 });
+                if self.expr_type(expression)? == Type::Text {
+                    self.drop_text_temporaries_except(None);
+                }
                 Ok(true)
             }
             StatementKind::GiveBack(expression) => {
@@ -4018,7 +4229,22 @@ impl<'a> Lowerer<'a> {
                 return Ok(dest);
             }
         }
-        self.lower_expression(expression)
+        let value = self.lower_expression(expression)?;
+        if self.expr_type(expression)? == Type::Text {
+            self.take_text_temporary(value);
+        }
+        Ok(value)
+    }
+
+    fn lower_nothing_expression(&mut self, expression: &Expression) -> Result<(), String> {
+        if matches!(
+            self.unwrap_parenthesized(expression).kind,
+            ExpressionKind::Literal(Literal::Nothing)
+        ) {
+            return Ok(());
+        }
+        let _ = self.lower_expression(expression)?;
+        Ok(())
     }
 
     fn lower_view_value(
@@ -4083,6 +4309,21 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_expression(&mut self, expression: &Expression) -> Result<ValueId, String> {
+        let outermost = self.text_expression_depth == 0;
+        self.text_expression_depth += 1;
+        let result = self.lower_expression_inner(expression);
+        self.text_expression_depth -= 1;
+        if outermost {
+            let keep = match &result {
+                Ok(value) if self.expr_type(expression)? == Type::Text => Some(*value),
+                _ => None,
+            };
+            self.drop_text_temporaries_except(keep);
+        }
+        result
+    }
+
+    fn lower_expression_inner(&mut self, expression: &Expression) -> Result<ValueId, String> {
         match &expression.kind {
             ExpressionKind::Parenthesized(inner) => self.lower_expression(inner),
             ExpressionKind::Literal(literal) => match literal {
@@ -4098,7 +4339,11 @@ impl<'a> Lowerer<'a> {
                     });
                     Ok(dest)
                 }
-                Literal::Text(value) => Ok(self.builder.const_text(value.clone())),
+                Literal::Text(value) => {
+                    let text = self.builder.const_text(value.clone());
+                    self.register_text_temporary(text);
+                    Ok(text)
+                }
                 Literal::Truth(value) => Ok(self.builder.const_truth(*value)),
                 Literal::None => self.make_variant(expression, 1, Vec::new()),
                 Literal::Nothing => Err(
@@ -4386,17 +4631,32 @@ impl<'a> Lowerer<'a> {
                     BinaryOperator::AtMost => BinaryOp::AtMost,
                     BinaryOperator::AtLeast => BinaryOp::AtLeast,
                 };
-                Ok(self.builder.binary(op, left_value, right_value))
+                let value = self.builder.binary(op, left_value, right_value);
+                if result_ty == Type::Text {
+                    self.register_text_temporary(value);
+                }
+                Ok(value)
             }
             ExpressionKind::Convert { value, .. } => {
+                let source_ty = self.expr_type(value)?;
                 let value = self.lower_expression(value)?;
                 let target = self.expr_type(expression)?;
                 let dest = self.fresh();
-                self.builder.emit(Instruction::Convert {
-                    dest,
-                    value,
-                    target,
-                });
+                if source_ty == Type::Text && target == Type::Text {
+                    self.builder.emit(Instruction::TextClone {
+                        dest,
+                        source: value,
+                    });
+                } else {
+                    self.builder.emit(Instruction::Convert {
+                        dest,
+                        value,
+                        target: target.clone(),
+                    });
+                }
+                if target == Type::Text {
+                    self.register_text_temporary(dest);
+                }
                 Ok(dest)
             }
             ExpressionKind::Collection(entries) => {
@@ -4529,8 +4789,10 @@ impl<'a> Lowerer<'a> {
                         };
                         let _ = canonical;
                         let mut values = Vec::new();
+                        let fields = self
+                            .structure_fields(&expr_ty)
+                            .ok_or_else(|| format!("unknown structure `{name}`"))?;
                         for argument in arguments {
-                            let value = self.lower_owned_value(&argument.value)?;
                             let argument_name = argument
                                 .name
                                 .as_ref()
@@ -4538,6 +4800,19 @@ impl<'a> Lowerer<'a> {
                                 .ok_or_else(|| {
                                     "positional argument in structure constructor".to_owned()
                                 })?;
+                            let field_ty = fields
+                                .iter()
+                                .find(|(field_name, _)| field_name == &argument_name)
+                                .map(|(_, field_ty)| field_ty)
+                                .ok_or_else(|| {
+                                    format!("unknown field `{argument_name}` in `{name}`")
+                                })?;
+                            let value = if field_ty == &Type::Nothing {
+                                self.lower_nothing_expression(&argument.value)?;
+                                None
+                            } else {
+                                Some(self.lower_owned_value(&argument.value)?)
+                            };
                             values.push((argument_name, value));
                         }
                         let slot = self.fresh();
@@ -4545,14 +4820,14 @@ impl<'a> Lowerer<'a> {
                             dest: slot,
                             ty: expr_ty.clone(),
                         });
-                        let fields = self
-                            .structure_fields(&expr_ty)
-                            .ok_or_else(|| format!("unknown structure `{name}`"))?;
                         for (index, (field_name, field_ty)) in fields.iter().enumerate() {
+                            if field_ty == &Type::Nothing {
+                                continue;
+                            }
                             let value = values
                                 .iter()
                                 .find(|(name, _)| name == field_name)
-                                .map(|(_, value)| *value)
+                                .and_then(|(_, value)| *value)
                                 .ok_or_else(|| format!("missing field `{field_name}`"))?;
                             let ptr = self.fresh();
                             self.builder.emit(Instruction::FieldPtr {
@@ -4865,6 +5140,11 @@ impl<'a> Lowerer<'a> {
                             arguments: values,
                             result: result_type.clone(),
                         });
+                        if result_type == Type::Text {
+                            if let Some(dest) = dest {
+                                self.register_text_temporary(dest);
+                            }
+                        }
                         for token in tokens.into_iter().rev() {
                             self.builder.emit(Instruction::EndBorrow { borrow: token });
                         }
@@ -4876,14 +5156,61 @@ impl<'a> Lowerer<'a> {
                         };
                         let mut tokens = Vec::new();
                         let value = self.lower_view_value(&argument.value, false, &mut tokens)?;
+                        let source_ty = self.strip_views(&self.expr_type(&argument.value)?);
+                        let dest = self.fresh();
+                        match &source_ty {
+                            Type::Text => {
+                                self.builder.emit(Instruction::TextClone {
+                                    dest,
+                                    source: value,
+                                });
+                                self.register_text_temporary(dest);
+                            }
+                            Type::List(element)
+                                if **element == Type::Text || self.is_copy(element) =>
+                            {
+                                self.builder.emit(Instruction::ListClone {
+                                    dest,
+                                    list: value,
+                                    element: (**element).clone(),
+                                    clone_callback: collection_clone_callback_symbol(element),
+                                });
+                            }
+                            Type::Map(key, map_value)
+                                if (**key == Type::Text || self.is_copy(key))
+                                    && (**map_value == Type::Text || self.is_copy(map_value)) =>
+                            {
+                                self.builder.emit(Instruction::MapClone {
+                                    dest,
+                                    map: value,
+                                    key: (**key).clone(),
+                                    value: (**map_value).clone(),
+                                    hash_callback: map_hash_callback_symbol(key),
+                                    eq_callback: map_eq_callback_symbol(key),
+                                    clone_key_callback: collection_clone_callback_symbol(key),
+                                    clone_value_callback: collection_clone_callback_symbol(
+                                        map_value,
+                                    ),
+                                });
+                            }
+                            Type::Named { name, .. } if name == "Problem" => {
+                                self.clone_problem_into(value, dest, &source_ty)?;
+                            }
+                            _ if self.is_copy(&source_ty) => {
+                                self.builder.emit(Instruction::Copy {
+                                    dest,
+                                    source: value,
+                                });
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "native deep clone is not yet supported for `{source_ty}`"
+                                ));
+                            }
+                        }
                         for token in tokens.into_iter().rev() {
                             self.builder.emit(Instruction::EndBorrow { borrow: token });
                         }
-                        let dest = self.fresh();
-                        self.builder.emit(Instruction::Copy {
-                            dest,
-                            source: value,
-                        });
                         Ok(dest)
                     }
                     ResolvedCall::Builtin { name } if name == "new_list" => {
@@ -5060,6 +5387,11 @@ impl<'a> Lowerer<'a> {
                             arguments: values,
                             result: result_type.clone(),
                         });
+                        if result_type == Type::Text {
+                            if let Some(dest) = dest {
+                                self.register_text_temporary(dest);
+                            }
+                        }
                         for token in tokens.into_iter().rev() {
                             self.builder.emit(Instruction::EndBorrow { borrow: token });
                         }
@@ -5108,8 +5440,13 @@ impl<'a> Lowerer<'a> {
                                             dest,
                                             closure: loaded,
                                             arguments: values,
-                                            result: result_type,
+                                            result: result_type.clone(),
                                         });
+                                        if result_type == Type::Text {
+                                            if let Some(dest) = dest {
+                                                self.register_text_temporary(dest);
+                                            }
+                                        }
                                         for token in tokens.into_iter().rev() {
                                             self.builder
                                                 .emit(Instruction::EndBorrow { borrow: token });
@@ -5122,8 +5459,13 @@ impl<'a> Lowerer<'a> {
                                     dest,
                                     callable,
                                     arguments: values,
-                                    result: result_type,
+                                    result: result_type.clone(),
                                 });
+                                if result_type == Type::Text {
+                                    if let Some(dest) = dest {
+                                        self.register_text_temporary(dest);
+                                    }
+                                }
                                 for token in tokens.into_iter().rev() {
                                     self.builder.emit(Instruction::EndBorrow { borrow: token });
                                 }
@@ -5136,8 +5478,13 @@ impl<'a> Lowerer<'a> {
                                     dest,
                                     closure: closure_value,
                                     arguments: values,
-                                    result: result_type,
+                                    result: result_type.clone(),
                                 });
+                                if result_type == Type::Text {
+                                    if let Some(dest) = dest {
+                                        self.register_text_temporary(dest);
+                                    }
+                                }
                                 for token in tokens.into_iter().rev() {
                                     self.builder.emit(Instruction::EndBorrow { borrow: token });
                                 }
@@ -5152,8 +5499,13 @@ impl<'a> Lowerer<'a> {
                                     dest,
                                     callable,
                                     arguments: values,
-                                    result: result_type,
+                                    result: result_type.clone(),
                                 });
+                                if result_type == Type::Text {
+                                    if let Some(dest) = dest {
+                                        self.register_text_temporary(dest);
+                                    }
+                                }
                                 for token in tokens.into_iter().rev() {
                                     self.builder.emit(Instruction::EndBorrow { borrow: token });
                                 }
@@ -5165,8 +5517,13 @@ impl<'a> Lowerer<'a> {
                                     dest,
                                     callable,
                                     arguments: values,
-                                    result: result_type,
+                                    result: result_type.clone(),
                                 });
+                                if result_type == Type::Text {
+                                    if let Some(dest) = dest {
+                                        self.register_text_temporary(dest);
+                                    }
+                                }
                                 for token in tokens.into_iter().rev() {
                                     self.builder.emit(Instruction::EndBorrow { borrow: token });
                                 }

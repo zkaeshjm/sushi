@@ -93,8 +93,8 @@ Built-in implementations required:
   `map from K to V` if `K, V Cloneable` (and Hashable for K); `array`, `box`,
   `option`, `result` of Cloneable types; `shared T` (clones the handle, any `T`);
   `Lock of T` (clones the handle, any Sendable `T`); `ChannelSender of T` (clones the
-  sender handle); `Problem`; `Handle of T` (Copy). User structures/choices do NOT get
-  automatic Cloneable; implement it explicitly.
+  sender handle); `Problem` (deep-clones its Text message); `Handle of T` (Copy).
+  User structures/choices do NOT get automatic Cloneable; implement it explicitly.
 - **Equal:** all integer types, `byte`, `truth`, `text`, `nothing`, `Problem`,
   `Handle of T` (index+generation equality), `option of T` if `T Equal`,
   `result of T or E` if `T,E Equal`. User types implement explicitly. (`decimal` uses
@@ -269,6 +269,9 @@ characters with value as borrowed text giving list of text   (* each element one
   including empty boundary pieces); splitting non-empty: standard semantics with
   empty pieces at leading/trailing/consecutive separators preserved.
 - Text is valid UTF-8 at all times; all functions preserve validity.
+- Text is length-aware; embedded NUL bytes are ordinary content and are preserved by
+  length, comparison, hashing, concatenation and display. No implicit C-string
+  terminator semantics apply.
 
 ### 3.3 `filesystem`
 

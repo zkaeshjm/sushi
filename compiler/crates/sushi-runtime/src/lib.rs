@@ -1,14 +1,14 @@
 //! Native runtime support for compiled Sushi programs.
 //!
-//! Text is represented as a null-terminated UTF-8 C string in this initial
-//! native subset; later milestones will replace it with the full length-prefixed
-//! runtime layout.
+//! Text is represented by an opaque pointer to an 8-byte tagged-length header
+//! followed by immutable UTF-8 bytes. The high length bit marks static literals.
 
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
-
-use std::ffi::{CStr, CString};
-use std::os::raw::c_char;
+use std::alloc::{Layout, alloc, dealloc};
 use std::sync::Mutex;
+
+const TEXT_STATIC_BIT: u64 = 1 << 63;
+const TEXT_LENGTH_MASK: u64 = !TEXT_STATIC_BIT;
+const TEXT_HEADER_SIZE: usize = std::mem::size_of::<u64>();
 
 static OUTPUT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -37,19 +37,71 @@ fn format_decimal(value: f64) -> String {
     text
 }
 
-fn into_c_string(value: String) -> *mut c_char {
-    CString::new(value)
-        .unwrap_or_else(|_| CString::new("").expect("empty CString"))
-        .into_raw()
+fn allocate_text(bytes: &[u8]) -> *mut u8 {
+    if std::str::from_utf8(bytes).is_err() {
+        abort_runtime("invalid UTF-8 text");
+    }
+    let length = u64::try_from(bytes.len()).unwrap_or_else(|_| abort_runtime("text too large"));
+    if length > TEXT_LENGTH_MASK {
+        abort_runtime("text too large");
+    }
+    let size = TEXT_HEADER_SIZE
+        .checked_add(bytes.len())
+        .unwrap_or_else(|| abort_runtime("text allocation size overflow"));
+    let layout = Layout::from_size_align(size, std::mem::align_of::<u64>())
+        .unwrap_or_else(|_| abort_runtime("text allocation layout overflow"));
+    let object = unsafe { alloc(layout) };
+    if object.is_null() {
+        abort_runtime("allocation failure (out of memory)");
+    }
+    unsafe {
+        object.cast::<u64>().write(length);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), object.add(TEXT_HEADER_SIZE), bytes.len());
+    }
+    object
 }
 
-unsafe fn text_from_ptr(pointer: *const c_char) -> String {
+fn allocate_text_from_string(value: String) -> *mut u8 {
+    allocate_text(value.as_bytes())
+}
+
+unsafe fn text_bytes<'a>(pointer: *const u8) -> &'a [u8] {
     if pointer.is_null() {
-        return String::new();
+        abort_runtime("null text handle");
     }
-    unsafe { CStr::from_ptr(pointer) }
-        .to_string_lossy()
-        .into_owned()
+    let tagged_length = unsafe { pointer.cast::<u64>().read() };
+    let length = usize::try_from(tagged_length & TEXT_LENGTH_MASK)
+        .unwrap_or_else(|_| abort_runtime("text length overflow"));
+    if length > isize::MAX as usize {
+        abort_runtime("text too large");
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer.add(TEXT_HEADER_SIZE), length) };
+    if std::str::from_utf8(bytes).is_err() {
+        abort_runtime("invalid UTF-8 text");
+    }
+    bytes
+}
+
+unsafe fn text_str<'a>(pointer: *const u8) -> &'a str {
+    unsafe { std::str::from_utf8_unchecked(text_bytes(pointer)) }
+}
+
+unsafe fn drop_text(pointer: *mut u8) {
+    if pointer.is_null() {
+        abort_runtime("null text handle");
+    }
+    let tagged_length = unsafe { pointer.cast::<u64>().read() };
+    if tagged_length & TEXT_STATIC_BIT != 0 {
+        return;
+    }
+    let length = usize::try_from(tagged_length & TEXT_LENGTH_MASK)
+        .unwrap_or_else(|_| abort_runtime("text length overflow"));
+    let size = TEXT_HEADER_SIZE
+        .checked_add(length)
+        .unwrap_or_else(|| abort_runtime("text allocation size overflow"));
+    let layout = Layout::from_size_align(size, std::mem::align_of::<u64>())
+        .unwrap_or_else(|_| abort_runtime("text allocation layout overflow"));
+    unsafe { dealloc(pointer, layout) };
 }
 
 #[unsafe(no_mangle)]
@@ -82,62 +134,150 @@ pub extern "C" fn sushi_show_decimal(value: f64) {
     print_line(&format_decimal(value));
 }
 
+/// Prints the full UTF-8 payload, including embedded NUL bytes.
+///
+/// # Safety
+/// `pointer` must reference a live Text object for the duration of this call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_show_text(pointer: *const c_char) {
-    print_line(&unsafe { text_from_ptr(pointer) });
+pub unsafe extern "C" fn sushi_show_text(pointer: *const u8) {
+    print_line(unsafe { text_str(pointer) });
+}
+
+/// Constructs an owned Text from a UTF-8 byte slice.
+///
+/// # Safety
+/// For nonzero `length`, `bytes` must point to `length` readable bytes and
+/// remain valid for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sushi_text_from_bytes(bytes: *const u8, length: u64) -> *mut u8 {
+    let length = usize::try_from(length).unwrap_or_else(|_| abort_runtime("text length overflow"));
+    if length > isize::MAX as usize {
+        abort_runtime("text too large");
+    }
+    if length > 0 && bytes.is_null() {
+        abort_runtime("null text source");
+    }
+    let bytes = if length == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(bytes, length) }
+    };
+    allocate_text(bytes)
+}
+
+/// Returns the UTF-8 byte length of a live Text object.
+///
+/// # Safety
+/// `pointer` must reference a live Text object.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sushi_text_byte_len(pointer: *const u8) -> u64 {
+    u64::try_from(unsafe { text_bytes(pointer) }.len())
+        .unwrap_or_else(|_| abort_runtime("text length overflow"))
+}
+
+/// Concatenates two borrowed Text objects into a newly-owned Text.
+///
+/// # Safety
+/// Both pointers must reference live Text objects for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sushi_join_text(left: *const u8, right: *const u8) -> *mut u8 {
+    let left = unsafe { text_bytes(left) };
+    let right = unsafe { text_bytes(right) };
+    let length = left
+        .len()
+        .checked_add(right.len())
+        .unwrap_or_else(|| abort_runtime("text allocation size overflow"));
+    let tagged_length = u64::try_from(length).unwrap_or_else(|_| abort_runtime("text too large"));
+    if tagged_length > TEXT_LENGTH_MASK {
+        abort_runtime("text too large");
+    }
+    let total = TEXT_HEADER_SIZE
+        .checked_add(length)
+        .unwrap_or_else(|| abort_runtime("text allocation size overflow"));
+    let layout = Layout::from_size_align(total, std::mem::align_of::<u64>())
+        .unwrap_or_else(|_| abort_runtime("text allocation layout overflow"));
+    let object = unsafe { alloc(layout) };
+    if object.is_null() {
+        abort_runtime("allocation failure (out of memory)");
+    }
+    unsafe {
+        object.cast::<u64>().write(tagged_length);
+        let payload = object.add(TEXT_HEADER_SIZE);
+        std::ptr::copy_nonoverlapping(left.as_ptr(), payload, left.len());
+        std::ptr::copy_nonoverlapping(right.as_ptr(), payload.add(left.len()), right.len());
+    }
+    object
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_join_text(left: *const c_char, right: *const c_char) -> *mut c_char {
-    let mut value = unsafe { text_from_ptr(left) };
-    value.push_str(&unsafe { text_from_ptr(right) });
-    into_c_string(value)
+pub extern "C" fn sushi_whole_to_text(value: i64) -> *mut u8 {
+    allocate_text_from_string(value.to_string())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_whole_to_text(value: i64) -> *mut c_char {
-    into_c_string(value.to_string())
+pub extern "C" fn sushi_natural_to_text(value: u64) -> *mut u8 {
+    allocate_text_from_string(value.to_string())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_natural_to_text(value: u64) -> *mut c_char {
-    into_c_string(value.to_string())
+pub extern "C" fn sushi_small_to_text(value: i32) -> *mut u8 {
+    allocate_text_from_string(value.to_string())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_small_to_text(value: i32) -> *mut c_char {
-    into_c_string(value.to_string())
+pub extern "C" fn sushi_byte_to_text(value: u8) -> *mut u8 {
+    allocate_text_from_string(value.to_string())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_byte_to_text(value: u8) -> *mut c_char {
-    into_c_string(value.to_string())
+pub extern "C" fn sushi_decimal_to_text(value: f64) -> *mut u8 {
+    allocate_text_from_string(format_decimal(value))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_decimal_to_text(value: f64) -> *mut c_char {
-    into_c_string(format_decimal(value))
+pub extern "C" fn sushi_truth_to_text(value: u8) -> *mut u8 {
+    allocate_text_from_string(if value != 0 { "true" } else { "false" }.to_owned())
 }
 
+/// Compares the complete byte sequences of two Text objects.
+///
+/// # Safety
+/// Both pointers must reference live Text objects for the duration of this call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_truth_to_text(value: u8) -> *mut c_char {
-    into_c_string(if value != 0 { "true" } else { "false" }.to_owned())
+pub unsafe extern "C" fn sushi_text_equal(left: *const u8, right: *const u8) -> u8 {
+    u8::from(unsafe { text_bytes(left) } == unsafe { text_bytes(right) })
 }
 
+/// Orders two Text objects by their UTF-8 string contents.
+///
+/// # Safety
+/// Both pointers must reference live Text objects for the duration of this call.
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_text_equal(left: *const c_char, right: *const c_char) -> u8 {
-    u8::from(unsafe { text_from_ptr(left) } == unsafe { text_from_ptr(right) })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn sushi_text_compare(left: *const c_char, right: *const c_char) -> i32 {
-    let left = unsafe { text_from_ptr(left) };
-    let right = unsafe { text_from_ptr(right) };
-    match left.cmp(&right) {
+pub unsafe extern "C" fn sushi_text_compare(left: *const u8, right: *const u8) -> i32 {
+    match unsafe { text_str(left) }.cmp(unsafe { text_str(right) }) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
     }
+}
+
+/// Deep-clones a live Text object.
+///
+/// # Safety
+/// `pointer` must reference a live Text object for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sushi_text_clone(pointer: *const u8) -> *mut u8 {
+    allocate_text(unsafe { text_bytes(pointer) })
+}
+
+/// Destroys an owned Text object. Static literal objects are immortal.
+///
+/// # Safety
+/// `pointer` must be a live, uniquely-owned dynamic Text handle or an immortal
+/// compiler literal. It must not be used or dropped again after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sushi_text_drop(pointer: *mut u8) {
+    unsafe { drop_text(pointer) };
 }
 
 // ---------------------------------------------------------------------------
@@ -260,7 +400,7 @@ unsafe fn list_reserve(header: &mut ListHeader, needed: u64, context: &str) {
         }
     }
     if !header.data.is_null() {
-        sushi_free_box(header.data);
+        unsafe { sushi_free_box(header.data) };
     }
     header.data = new_data;
     header.cap = new_cap;
@@ -323,22 +463,40 @@ pub extern "C" fn sushi_list_with_capacity(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_len(list: *mut u8) -> u64 {
+/// Returns the number of initialized elements in a list.
+///
+/// # Safety
+/// `list` must be a live list handle.
+pub unsafe extern "C" fn sushi_list_len(list: *mut u8) -> u64 {
     unsafe { list_header(list).len }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_capacity(list: *mut u8) -> u64 {
+/// Returns the allocated element capacity of a list.
+///
+/// # Safety
+/// `list` must be a live list handle.
+pub unsafe extern "C" fn sushi_list_capacity(list: *mut u8) -> u64 {
     unsafe { list_header(list).cap }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_ptr(list: *mut u8, index: u64) -> *mut u8 {
+/// Returns a pointer to an initialized list element.
+///
+/// # Safety
+/// `list` must be live and `index` in bounds. The returned pointer is invalidated
+/// by any operation that reallocates or removes list elements.
+pub unsafe extern "C" fn sushi_list_ptr(list: *mut u8, index: u64) -> *mut u8 {
     unsafe { list_element_pointer(list, index) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_get_copy(list: *mut u8, index: u64, out: *mut u8) -> u8 {
+/// Copies a list element's bytes to caller-provided storage.
+///
+/// # Safety
+/// `list` must be live. When the element size is nonzero and the index exists,
+/// `out` must be writable for one element.
+pub unsafe extern "C" fn sushi_list_get_copy(list: *mut u8, index: u64, out: *mut u8) -> u8 {
     let header = unsafe { list_header(list) };
     if index >= header.len {
         return 0;
@@ -361,13 +519,23 @@ pub extern "C" fn sushi_list_get_copy(list: *mut u8, index: u64, out: *mut u8) -
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_push(list: *mut u8, value: *const u8) {
+/// Appends the element bytes to a list.
+///
+/// # Safety
+/// `list` must be live. For nonzero element size, `value` must point to a
+/// readable element whose ownership is transferred to the list.
+pub unsafe extern "C" fn sushi_list_push(list: *mut u8, value: *const u8) {
     let header = unsafe { list_header(list) };
     let _ = unsafe { list_push_unchecked(header, value, "list capacity overflow") };
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_pop(list: *mut u8, out: *mut u8) -> u8 {
+/// Removes the final element and transfers its bytes into `out`.
+///
+/// # Safety
+/// `list` must be live. If a nonzero-sized element exists, `out` must be
+/// writable for one element.
+pub unsafe extern "C" fn sushi_list_pop(list: *mut u8, out: *mut u8) -> u8 {
     let header = unsafe { list_header(list) };
     if header.len == 0 {
         return 0;
@@ -392,7 +560,12 @@ pub extern "C" fn sushi_list_pop(list: *mut u8, out: *mut u8) -> u8 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_pop_front(list: *mut u8, out: *mut u8) -> u8 {
+/// Removes the first element and transfers its bytes into `out`.
+///
+/// # Safety
+/// `list` must be live. If a nonzero-sized element exists, `out` must be
+/// writable for one element.
+pub unsafe extern "C" fn sushi_list_pop_front(list: *mut u8, out: *mut u8) -> u8 {
     let header = unsafe { list_header(list) };
     if header.len == 0 {
         return 0;
@@ -427,7 +600,12 @@ pub extern "C" fn sushi_list_pop_front(list: *mut u8, out: *mut u8) -> u8 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_insert_at(list: *mut u8, index: u64, value: *const u8) {
+/// Inserts an element, transferring its ownership into the list.
+///
+/// # Safety
+/// `list` must be live, `index` must not exceed its length, and for nonzero
+/// element size `value` must point to readable element bytes.
+pub unsafe extern "C" fn sushi_list_insert_at(list: *mut u8, index: u64, value: *const u8) {
     let header = unsafe { list_header(list) };
     if index > header.len {
         abort_runtime("list insert index out of bounds");
@@ -474,7 +652,12 @@ pub extern "C" fn sushi_list_insert_at(list: *mut u8, index: u64, value: *const 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_remove_at(list: *mut u8, index: u64, out: *mut u8) {
+/// Removes an element and transfers its bytes into caller-owned storage.
+///
+/// # Safety
+/// `list` must be live, `index` must be in bounds, and `out` must be writable
+/// for one element when the element size is nonzero.
+pub unsafe extern "C" fn sushi_list_remove_at(list: *mut u8, index: u64, out: *mut u8) {
     let header = unsafe { list_header(list) };
     if index >= header.len {
         abort_runtime("list remove index out of bounds");
@@ -513,7 +696,11 @@ pub extern "C" fn sushi_list_remove_at(list: *mut u8, index: u64, out: *mut u8) 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_clear(list: *mut u8, drop_callback: DropCallback) {
+/// Drops all live elements and retains the list allocation.
+///
+/// # Safety
+/// `list` must be live and `drop_callback` must correctly destroy one element.
+pub unsafe extern "C" fn sushi_list_clear(list: *mut u8, drop_callback: DropCallback) {
     let header = unsafe { list_header(list) };
     for index in 0..header.len {
         let pointer = unsafe { list_element_pointer(list, index) };
@@ -523,7 +710,12 @@ pub extern "C" fn sushi_list_clear(list: *mut u8, drop_callback: DropCallback) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_destroy(list: *mut u8, drop_callback: DropCallback) {
+/// Drops all live elements and deallocates the list.
+///
+/// # Safety
+/// `list` must be a live uniquely-owned list handle and `drop_callback` must
+/// correctly destroy one element.
+pub unsafe extern "C" fn sushi_list_destroy(list: *mut u8, drop_callback: DropCallback) {
     if list.is_null() {
         return;
     }
@@ -534,14 +726,19 @@ pub extern "C" fn sushi_list_destroy(list: *mut u8, drop_callback: DropCallback)
     }
     header.len = 0;
     if !header.data.is_null() {
-        sushi_free_box(header.data);
+        unsafe { sushi_free_box(header.data) };
         header.data = std::ptr::null_mut();
     }
-    sushi_free_box(list);
+    unsafe { sushi_free_box(list) };
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_list_clone(list: *mut u8, clone_callback: CloneCallback) -> *mut u8 {
+/// Deep-clones each list element using `clone_callback`.
+///
+/// # Safety
+/// `list` must be live and `clone_callback` must initialize each destination
+/// element with a valid independent clone.
+pub unsafe extern "C" fn sushi_list_clone(list: *mut u8, clone_callback: CloneCallback) -> *mut u8 {
     let source = unsafe { list_header(list) };
     let cloned = sushi_list_new(source.elem_size, source.elem_align);
     let destination = unsafe { list_header(cloned) };
@@ -716,7 +913,7 @@ unsafe fn map_rehash(header: &mut MapHeader, new_cap: u64) {
         }
     }
     if !old_data.is_null() {
-        sushi_free_box(old_data);
+        unsafe { sushi_free_box(old_data) };
     }
 }
 
@@ -802,17 +999,31 @@ pub extern "C" fn sushi_map_new(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_len(map: *mut u8) -> u64 {
+/// Returns the number of live entries.
+///
+/// # Safety
+/// `map` must be a live map handle.
+pub unsafe extern "C" fn sushi_map_len(map: *mut u8) -> u64 {
     unsafe { map_header(map).len }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_capacity(map: *mut u8) -> u64 {
+/// Returns the map's slot capacity.
+///
+/// # Safety
+/// `map` must be a live map handle.
+pub unsafe extern "C" fn sushi_map_capacity(map: *mut u8) -> u64 {
     unsafe { map_header(map).cap }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_get_copy(
+/// Copies a matching value into caller-provided storage.
+///
+/// # Safety
+/// `map` must be live; `key` must point to a valid key; callbacks must be valid
+/// for the map's key type; and `out` must be writable when a nonzero-sized
+/// value is found.
+pub unsafe extern "C" fn sushi_map_get_copy(
     map: *mut u8,
     key: *const u8,
     hash_callback: HashCallback,
@@ -843,7 +1054,12 @@ pub extern "C" fn sushi_map_get_copy(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_contains(
+/// Tests whether a key is present.
+///
+/// # Safety
+/// `map` must be live; `key` must point to a valid key; and both callbacks must
+/// be valid for the map's key type.
+pub unsafe extern "C" fn sushi_map_contains(
     map: *mut u8,
     key: *const u8,
     hash_callback: HashCallback,
@@ -855,7 +1071,14 @@ pub extern "C" fn sushi_map_contains(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_insert(
+/// Inserts or replaces an entry, transferring key/value ownership.
+///
+/// # Safety
+/// `map` must be live; `key`, `value`, and optional `out_old` storage must be
+/// valid for their respective sizes; all callbacks must match the key/value
+/// types and remain callable. A replacement consumes the new key through
+/// `key_drop_callback`.
+pub unsafe extern "C" fn sushi_map_insert(
     map: *mut u8,
     key: *const u8,
     value: *const u8,
@@ -968,7 +1191,12 @@ pub extern "C" fn sushi_map_insert(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_remove(
+/// Removes an entry, transferring its value to `out` and dropping its key.
+///
+/// # Safety
+/// `map` must be live; `key` and `out` must be valid for their respective
+/// types; and callbacks must match the key type.
+pub unsafe extern "C" fn sushi_map_remove(
     map: *mut u8,
     key: *const u8,
     hash_callback: HashCallback,
@@ -1004,7 +1232,12 @@ pub extern "C" fn sushi_map_remove(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_clear(
+/// Drops live entries and retains the map allocation.
+///
+/// # Safety
+/// `map` must be live and the callbacks must correctly destroy its key/value
+/// types.
+pub unsafe extern "C" fn sushi_map_clear(
     map: *mut u8,
     key_drop_callback: DropCallback,
     value_drop_callback: DropCallback,
@@ -1027,7 +1260,12 @@ pub extern "C" fn sushi_map_clear(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_destroy(
+/// Drops live entries and deallocates the map.
+///
+/// # Safety
+/// `map` must be a live uniquely-owned handle and the callbacks must correctly
+/// destroy its key/value types.
+pub unsafe extern "C" fn sushi_map_destroy(
     map: *mut u8,
     key_drop_callback: DropCallback,
     value_drop_callback: DropCallback,
@@ -1049,14 +1287,19 @@ pub extern "C" fn sushi_map_destroy(
     header.len = 0;
     header.used = 0;
     if !header.data.is_null() {
-        sushi_free_box(header.data);
+        unsafe { sushi_free_box(header.data) };
         header.data = std::ptr::null_mut();
     }
-    sushi_free_box(map);
+    unsafe { sushi_free_box(map) };
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_clone(
+/// Deep-clones all live map keys and values.
+///
+/// # Safety
+/// `map` must be live; callbacks must correctly compare and independently
+/// clone the map's key/value types.
+pub unsafe extern "C" fn sushi_map_clone(
     map: *mut u8,
     _hash_callback: HashCallback,
     eq_callback: EqCallback,
@@ -1109,7 +1352,11 @@ pub extern "C" fn sushi_map_clone(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_slot_state(map: *mut u8, slot: u64) -> u8 {
+/// Returns a slot's state (empty, live, or tombstone).
+///
+/// # Safety
+/// `map` must be live and `slot` must be in bounds.
+pub unsafe extern "C" fn sushi_map_slot_state(map: *mut u8, slot: u64) -> u8 {
     let header = unsafe { map_header(map) };
     if slot >= header.cap {
         abort_runtime("map slot index out of bounds");
@@ -1119,7 +1366,12 @@ pub extern "C" fn sushi_map_slot_state(map: *mut u8, slot: u64) -> u8 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_slot_key_ptr(map: *mut u8, slot: u64) -> *mut u8 {
+/// Returns a live key slot pointer.
+///
+/// # Safety
+/// `map` must be live and `slot` must name an occupied entry. The pointer is
+/// invalidated by map mutation or destruction.
+pub unsafe extern "C" fn sushi_map_slot_key_ptr(map: *mut u8, slot: u64) -> *mut u8 {
     let header = unsafe { map_header(map) };
     if slot >= header.cap {
         abort_runtime("map slot index out of bounds");
@@ -1128,7 +1380,12 @@ pub extern "C" fn sushi_map_slot_key_ptr(map: *mut u8, slot: u64) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_slot_value_ptr(map: *mut u8, slot: u64) -> *mut u8 {
+/// Returns a live value slot pointer.
+///
+/// # Safety
+/// `map` must be live and `slot` must name an occupied entry. The pointer is
+/// invalidated by map mutation or destruction.
+pub unsafe extern "C" fn sushi_map_slot_value_ptr(map: *mut u8, slot: u64) -> *mut u8 {
     let header = unsafe { map_header(map) };
     if slot >= header.cap {
         abort_runtime("map slot index out of bounds");
@@ -1137,7 +1394,12 @@ pub extern "C" fn sushi_map_slot_value_ptr(map: *mut u8, slot: u64) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_take_slot_key(map: *mut u8, slot: u64, out: *mut u8) {
+/// Copies a key out of a slot and marks the entry as moved.
+///
+/// # Safety
+/// `map` must be live, `slot` must name an occupied entry, and `out` must be
+/// writable for one key.
+pub unsafe extern "C" fn sushi_map_take_slot_key(map: *mut u8, slot: u64, out: *mut u8) {
     let header = unsafe { map_header(map) };
     if slot >= header.cap {
         abort_runtime("map slot index out of bounds");
@@ -1151,7 +1413,12 @@ pub extern "C" fn sushi_map_take_slot_key(map: *mut u8, slot: u64, out: *mut u8)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_map_take_slot_value(map: *mut u8, slot: u64, out: *mut u8) {
+/// Copies a value out of a slot and marks the entry as moved.
+///
+/// # Safety
+/// `map` must be live, `slot` must name an occupied entry, and `out` must be
+/// writable for one value.
+pub unsafe extern "C" fn sushi_map_take_slot_value(map: *mut u8, slot: u64, out: *mut u8) {
     let header = unsafe { map_header(map) };
     if slot >= header.cap {
         abort_runtime("map slot index out of bounds");
@@ -1188,19 +1455,22 @@ fn fnv1a_bytes(bytes: &[u8]) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_hash_bytes(pointer: *const u8, length: u64) -> u64 {
+/// Hashes a byte slice.
+///
+/// # Safety
+/// If `length` is nonzero, `pointer` must reference that many readable bytes.
+pub unsafe extern "C" fn sushi_hash_bytes(pointer: *const u8, length: u64) -> u64 {
     if length == 0 {
         return fnv1a_bytes(&[]);
     }
     if pointer.is_null() {
         abort_runtime("null hash source");
     }
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            pointer,
-            usize::try_from(length).unwrap_or_else(|_| abort_runtime("hash length overflow")),
-        )
-    };
+    let length = usize::try_from(length).unwrap_or_else(|_| abort_runtime("hash length overflow"));
+    if length > isize::MAX as usize {
+        abort_runtime("hash length overflow");
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pointer, length) };
     fnv1a_bytes(bytes)
 }
 
@@ -1230,14 +1500,12 @@ pub extern "C" fn sushi_hash_truth(value: u8) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_hash_text(pointer: *const c_char) -> u64 {
-    let text = unsafe { text_from_ptr(pointer) };
-    fnv1a_bytes(text.as_bytes())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn sushi_text_clone(pointer: *const c_char) -> *mut c_char {
-    into_c_string(unsafe { text_from_ptr(pointer) })
+/// Hashes the complete UTF-8 payload of a Text object.
+///
+/// # Safety
+/// `pointer` must reference a live Text object.
+pub unsafe extern "C" fn sushi_hash_text(pointer: *const u8) -> u64 {
+    fnv1a_bytes(unsafe { text_bytes(pointer) })
 }
 
 // ---------------------------------------------------------------------------
@@ -1298,7 +1566,12 @@ pub extern "C" fn sushi_alloc_box(size: u64, align: u64) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn sushi_free_box(pointer: *mut u8) {
+/// Frees a payload returned by `sushi_alloc_box`.
+///
+/// # Safety
+/// `pointer` must be null or a live, uniquely-owned pointer returned by
+/// `sushi_alloc_box`, and it must not be used or freed again.
+pub unsafe extern "C" fn sushi_free_box(pointer: *mut u8) {
     use std::alloc::{Layout, dealloc};
     if pointer.is_null() {
         return;
@@ -1315,12 +1588,215 @@ pub extern "C" fn sushi_free_box(pointer: *mut u8) {
 }
 
 #[cfg(test)]
+mod text_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn text_preserves_embedded_nul_and_uses_full_byte_length() {
+        let bytes = b"a\0b";
+        let text = unsafe { sushi_text_from_bytes(bytes.as_ptr(), bytes.len() as u64) };
+        let shorter = unsafe { sushi_text_from_bytes(b"a".as_ptr(), 1) };
+        assert_eq!(unsafe { sushi_text_byte_len(text) }, 3);
+        assert_eq!(unsafe { text_bytes(text) }, bytes);
+        assert_eq!(unsafe { sushi_text_equal(text, shorter) }, 0);
+        assert_eq!(unsafe { sushi_text_compare(text, shorter) }, 1);
+        unsafe {
+            sushi_text_drop(text);
+            sushi_text_drop(shorter);
+        }
+    }
+
+    #[test]
+    fn text_clone_is_independent_and_empty_text_is_owned() {
+        let original = unsafe { sushi_text_from_bytes(b"clone".as_ptr(), 5) };
+        let cloned = unsafe { sushi_text_clone(original) };
+        assert_ne!(original, cloned);
+        unsafe { sushi_text_drop(original) };
+        assert_eq!(unsafe { text_bytes(cloned) }, b"clone");
+        unsafe { sushi_text_drop(cloned) };
+
+        let empty = unsafe { sushi_text_from_bytes(std::ptr::null(), 0) };
+        assert_eq!(unsafe { sushi_text_byte_len(empty) }, 0);
+        unsafe { sushi_text_drop(empty) };
+    }
+
+    #[test]
+    fn text_drop_ignores_immortal_static_storage() {
+        #[repr(C, align(8))]
+        struct StaticText {
+            tagged_length: u64,
+            bytes: [u8; 3],
+        }
+
+        static LITERAL: StaticText = StaticText {
+            tagged_length: TEXT_STATIC_BIT | 3,
+            bytes: *b"lit",
+        };
+        let literal = std::ptr::addr_of!(LITERAL).cast::<u8>() as *mut u8;
+        unsafe {
+            sushi_text_drop(literal);
+            assert_eq!(text_bytes(literal), b"lit");
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_is_rejected_at_the_runtime_boundary() {
+        const CHILD_ENV: &str = "SUSHI_INVALID_TEXT_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let invalid = [0xff];
+            let _ = unsafe { sushi_text_from_bytes(invalid.as_ptr(), 1) };
+            panic!("invalid UTF-8 unexpectedly accepted");
+        }
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "text_tests::invalid_utf8_is_rejected_at_the_runtime_boundary",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("run invalid UTF-8 child");
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("invalid UTF-8 text"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn oversized_text_length_is_rejected_before_slice_creation() {
+        const CHILD_ENV: &str = "SUSHI_OVERSIZED_TEXT_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let length = u64::try_from(isize::MAX).expect("isize max fits u64") + 1;
+            let pointer = std::ptr::NonNull::<u8>::dangling().as_ptr();
+            let _ = unsafe { sushi_text_from_bytes(pointer, length) };
+            panic!("oversized Text unexpectedly accepted");
+        }
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "text_tests::oversized_text_length_is_rejected_before_slice_creation",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("run oversized Text child");
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("text too large"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(test)]
 mod collection_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static KEY_DROPS: AtomicUsize = AtomicUsize::new(0);
     static VALUE_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    fn sushi_list_len(list: *mut u8) -> u64 {
+        unsafe { super::sushi_list_len(list) }
+    }
+
+    fn sushi_list_ptr(list: *mut u8, index: u64) -> *mut u8 {
+        unsafe { super::sushi_list_ptr(list, index) }
+    }
+
+    fn sushi_list_push(list: *mut u8, value: *const u8) {
+        unsafe { super::sushi_list_push(list, value) }
+    }
+
+    fn sushi_list_destroy(list: *mut u8, drop_callback: DropCallback) {
+        unsafe { super::sushi_list_destroy(list, drop_callback) }
+    }
+
+    fn sushi_map_len(map: *mut u8) -> u64 {
+        unsafe { super::sushi_map_len(map) }
+    }
+
+    fn sushi_map_capacity(map: *mut u8) -> u64 {
+        unsafe { super::sushi_map_capacity(map) }
+    }
+
+    fn sushi_map_get_copy(
+        map: *mut u8,
+        key: *const u8,
+        hash_callback: HashCallback,
+        eq_callback: EqCallback,
+        out: *mut u8,
+    ) -> u8 {
+        unsafe { super::sushi_map_get_copy(map, key, hash_callback, eq_callback, out) }
+    }
+
+    fn sushi_map_contains(
+        map: *mut u8,
+        key: *const u8,
+        hash_callback: HashCallback,
+        eq_callback: EqCallback,
+    ) -> u8 {
+        unsafe { super::sushi_map_contains(map, key, hash_callback, eq_callback) }
+    }
+
+    fn sushi_map_insert(
+        map: *mut u8,
+        key: *const u8,
+        value: *const u8,
+        hash_callback: HashCallback,
+        eq_callback: EqCallback,
+        key_drop_callback: DropCallback,
+        out_old: *mut u8,
+    ) -> u8 {
+        unsafe {
+            super::sushi_map_insert(
+                map,
+                key,
+                value,
+                hash_callback,
+                eq_callback,
+                key_drop_callback,
+                out_old,
+            )
+        }
+    }
+
+    fn sushi_map_remove(
+        map: *mut u8,
+        key: *const u8,
+        hash_callback: HashCallback,
+        eq_callback: EqCallback,
+        key_drop_callback: DropCallback,
+        out: *mut u8,
+    ) -> u8 {
+        unsafe {
+            super::sushi_map_remove(map, key, hash_callback, eq_callback, key_drop_callback, out)
+        }
+    }
+
+    fn sushi_map_destroy(
+        map: *mut u8,
+        key_drop_callback: DropCallback,
+        value_drop_callback: DropCallback,
+    ) {
+        unsafe { super::sushi_map_destroy(map, key_drop_callback, value_drop_callback) }
+    }
+
+    fn sushi_map_slot_state(map: *mut u8, slot: u64) -> u8 {
+        unsafe { super::sushi_map_slot_state(map, slot) }
+    }
+
+    fn sushi_map_take_slot_key(map: *mut u8, slot: u64, out: *mut u8) {
+        unsafe { super::sushi_map_take_slot_key(map, slot, out) }
+    }
+
+    fn sushi_map_take_slot_value(map: *mut u8, slot: u64, out: *mut u8) {
+        unsafe { super::sushi_map_take_slot_value(map, slot, out) }
+    }
 
     unsafe extern "C" fn constant_hash(_: *const u8) -> u64 {
         3

@@ -2,8 +2,14 @@
 
 **Status:** Phase 1 architecture; Phase 2 complete, Phase 4 native core
 implemented through Milestone 18 and M19.1–M19.5 closure capture metadata, concrete
-environment planning, typed SIR closure operations, native LLVM environment and
-indirect-invocation lowering. The `compiler/` Rust
+environment planning, typed SIR closure operations, and LLVM-text environment and
+indirect-invocation lowering. M19.5's supported non-escaping, by-value closure subset
+is natively verified under the LLVM 18.1.3 toolchain (`llc-18`): deterministic
+reverse-order, exactly-once capture cleanup is confirmed by running the emitted
+executables. M20 has wired a tagged-length, ownership-aware Text ABI through
+runtime, SIR, lowering, LLVM and Text collection glue; its native execution and full
+workspace validation remain pending.
+The `compiler/` Rust
 workspace has 14 crates:
 `sushi-source`, `sushi-diagnostics`, `sushi-syntax`, `sushi-hir`, `sushi-types`,
 `sushi-ownership`, `sushi-mono`, `sushi-closures`, `sushi-ir`, `sushi-opt`,

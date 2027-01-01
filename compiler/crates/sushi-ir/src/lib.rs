@@ -118,6 +118,10 @@ pub enum Instruction {
     ConstText { dest: ValueId, value: String },
     /// Copy value.
     Copy { dest: ValueId, source: ValueId },
+    /// Deep-clone a Text value without consuming the source.
+    TextClone { dest: ValueId, source: ValueId },
+    /// Consume and destroy one owned Text value.
+    TextDrop { value: ValueId },
     /// Unary operation.
     Unary {
         dest: ValueId,
@@ -198,7 +202,7 @@ pub enum Instruction {
     },
     /// Free a box allocation (the caller has already destroyed the payload).
     FreeBox { value: ValueId },
-    /// Explicit drop marker.
+    /// Explicit drop marker for non-Text values.
     Drop { value: ValueId },
     /// Create an empty list with the concrete element type.
     ListNew { dest: ValueId, element: Type },
@@ -2596,7 +2600,24 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
             }
             match instruction {
                 Instruction::Copy { source, .. } => {
-                    check_use(function, block.id, *source, &defined, errors, "copy")
+                    check_use(function, block.id, *source, &defined, errors, "copy");
+                    if defined.get(source) == Some(&Type::Text) {
+                        errors.push(format!(
+                            "function `{}` block {:?}: Text is non-Copy; use TextClone",
+                            function.name, block.id
+                        ));
+                    }
+                }
+                Instruction::TextClone { source, .. } => {
+                    check_use(function, block.id, *source, &defined, errors, "TextClone");
+                    if let Some(source_ty) = defined.get(source) {
+                        if source_ty != &Type::Text {
+                            errors.push(format!(
+                                "function `{}` block {:?}: TextClone requires Text, found `{source_ty}`",
+                                function.name, block.id
+                            ));
+                        }
+                    }
                 }
                 Instruction::Unary { operand, .. } => {
                     check_use(function, block.id, *operand, &defined, errors, "unary")
@@ -2629,7 +2650,24 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
                     }
                 }
                 Instruction::Drop { value } => {
-                    check_use(function, block.id, *value, &defined, errors, "drop")
+                    check_use(function, block.id, *value, &defined, errors, "drop");
+                    if defined.get(value) == Some(&Type::Text) {
+                        errors.push(format!(
+                            "function `{}` block {:?}: Text must be destroyed with TextDrop",
+                            function.name, block.id
+                        ));
+                    }
+                }
+                Instruction::TextDrop { value } => {
+                    check_use(function, block.id, *value, &defined, errors, "TextDrop");
+                    if let Some(value_ty) = defined.get(value) {
+                        if value_ty != &Type::Text {
+                            errors.push(format!(
+                                "function `{}` block {:?}: TextDrop requires Text, found `{value_ty}`",
+                                function.name, block.id
+                            ));
+                        }
+                    }
                 }
                 Instruction::Load { pointer, .. } => {
                     check_use(function, block.id, *pointer, &defined, errors, "load")
@@ -2764,6 +2802,7 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
                 Instruction::Copy { dest, source } => {
                     defined.get(source).cloned().map(|ty| (*dest, ty))
                 }
+                Instruction::TextClone { dest, .. } => Some((*dest, Type::Text)),
                 Instruction::Unary { dest, op, operand } => {
                     let operand_ty = defined.get(operand).cloned();
                     match (op, operand_ty) {
@@ -2836,7 +2875,7 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
                     target,
                 } => {
                     if let Some(source) = defined.get(value).cloned() {
-                        let allowed = source == *target
+                        let allowed = (source == *target && source != Type::Text)
                             || (source.is_integer()
                                 && (target.is_integer()
                                     || *target == Type::Decimal
@@ -3004,7 +3043,7 @@ fn verify_function(function: &Function, module: &Module, errors: &mut Vec<String
                     }
                     Some((*dest, Type::RawPointer(Box::new(field_ty.clone()))))
                 }
-                Instruction::Drop { .. } => None,
+                Instruction::Drop { .. } | Instruction::TextDrop { .. } => None,
                 Instruction::ListNew { .. }
                 | Instruction::ListWithCapacity { .. }
                 | Instruction::ListLen { .. }
@@ -3862,6 +3901,37 @@ fn verify_ownership(function: &Function, module: &Module, errors: &mut Vec<Strin
                     }
                     let _ = dest;
                 }
+                Instruction::TextClone { dest, source } => {
+                    let source_state = state
+                        .moved_values
+                        .get(&source.0)
+                        .copied()
+                        .unwrap_or(OWN_INIT);
+                    if source_state != OWN_INIT {
+                        report!(
+                            "function `{}`: TextClone uses moved or destroyed value %v{}",
+                            function.name,
+                            source.0
+                        );
+                    }
+                    state.moved_values.insert(dest.0, OWN_INIT);
+                }
+                Instruction::TextDrop { value } => {
+                    let value_state = state
+                        .moved_values
+                        .get(&value.0)
+                        .copied()
+                        .unwrap_or(OWN_INIT);
+                    if value_state != OWN_INIT {
+                        report!(
+                            "function `{}`: duplicate or invalid TextDrop of value %v{}",
+                            function.name,
+                            value.0
+                        );
+                    } else {
+                        state.moved_values.insert(value.0, OWN_DROPPED);
+                    }
+                }
                 Instruction::Drop { value } => {
                     if state.closures.contains_key(&value.0)
                         || state.environments.contains_key(&value.0)
@@ -4158,6 +4228,19 @@ fn verify_ownership(function: &Function, module: &Module, errors: &mut Vec<Strin
                         );
                         continue;
                     }
+                    if let Some((field_index, _)) = environment_state
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, field)| **field != OWN_INIT)
+                    {
+                        report!(
+                            "function `{}`: move of environment %v{} with moved capture field {field_index}",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    }
                     environment_state.phase = ENV_MOVED;
                     state.environments.insert(environment.0, environment_state);
                     let mut moved_state = state
@@ -4179,6 +4262,19 @@ fn verify_ownership(function: &Function, module: &Module, errors: &mut Vec<Strin
                         continue;
                     };
                     if environment_state.phase == ENV_FINISHED {
+                        if let Some((field_index, _)) = environment_state
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, field)| **field != OWN_INIT)
+                        {
+                            report!(
+                                "function `{}`: drop of environment %v{} with moved capture field {field_index}",
+                                function.name,
+                                environment.0
+                            );
+                            continue;
+                        }
                         if let Some(environment_state) = state.environments.get_mut(&environment.0)
                         {
                             environment_state.phase = ENV_DROPPED;
@@ -4224,6 +4320,19 @@ fn verify_ownership(function: &Function, module: &Module, errors: &mut Vec<Strin
                     if environment_state.phase != ENV_FINISHED {
                         report!(
                             "function `{}`: closure construction requires a finished environment, %v{} is not finished",
+                            function.name,
+                            environment.0
+                        );
+                        continue;
+                    }
+                    if let Some((field_index, _)) = environment_state
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, field)| **field != OWN_INIT)
+                    {
+                        report!(
+                            "function `{}`: closure construction of environment %v{} with moved capture field {field_index}",
                             function.name,
                             environment.0
                         );

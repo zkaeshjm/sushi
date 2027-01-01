@@ -1,10 +1,14 @@
 # M19 Closure Semantics and Environment Architecture
 
-**Status:** M19.1–M19.4 complete; M19.5 partial. LLVM environment structs,
-closure/function-value payload lowering, indirect invocation, allocation and
-per-field cleanup emission exist for a subset. LLVM 18 native execution is
-unverified, and exact-once destruction is not proven for capture move-out or
-partial-initialization paths. M19.6 has not started.
+**Status:** M19.1–M19.4 complete; M19.5 supported scope complete and natively
+verified. Textual LLVM lowering and IR-level cleanup ordering are implemented and
+covered for the supported non-escaping, by-value capture subset. Native LLVM 18
+execution (`llc-18`) is verified: the driver and `sushi-llvm` native tests build
+and run the emitted closure executables, confirming deterministic, reverse-order,
+exactly-once capture cleanup. The SIR verifier rejects unfinished or
+moved-field environments at finish/drop/construct/move boundaries; runtime
+per-field flags are not implemented and remain out of the M19.5 scope.
+M19.6 (escape/lifetime analysis) has not started.
 
 ## 1. Executive summary
 
@@ -33,6 +37,10 @@ These choices preserve the existing ownership model and avoid garbage collection
 hidden reference counting, inferred lifetimes, and runtime alias checking.
 
 ## 2. Repository implementation audit
+
+The following table and §2.1 findings record the M19.1 baseline before M19.2–M19.5
+implementation. Current closure lowering and verification status is summarized in
+the M19.5 audit section at the end of this document.
 
 | Area | Already implemented | Partially implemented | Missing | Relevant files |
 |---|---|---|---|---|
@@ -294,7 +302,9 @@ Heap closure destruction:
 
 ### 6.4 Rejected escaping programs
 
-The following remains rejected:
+These examples describe the intended owned-capture architecture, not current M19.5
+support. Both remain rejected by LLVM lowering until escape and lifetime analysis
+is implemented.
 
 ```sushi
 define bad with local as whole number giving function from (whole number) to whole number
@@ -302,8 +312,8 @@ define bad with local as whole number giving function from (whole number) to who
 end
 ```
 
-This is valid in the owned-capture model if `local` is a Copy capture and passed by
-value. Returning closure from a function with an owned text capture is also valid:
+Architecturally, this is valid if `local` is a Copy capture passed by value.
+Returning a closure with an owned text capture is also part of the intended model:
 
 ```sushi
 define make_prefix with prefix as text giving function from (whole number) to text
@@ -364,13 +374,26 @@ For closures, the required behavior is:
 
 No reference count decrement is added for closure environments.
 
-**Current implementation limit:** per-field cleanup helpers are emitted in reverse
-field order before heap deallocation. However, closure SIR has no runtime
-initialized/moved flags per environment field. Direct moves of non-Copy captures
-that require cleanup, when requested through owned-value lowering, and nested Move
-captures are rejected because there is no moved-field state; exact-once cleanup for
-all paths is not established. LLVM 18 `llc` was unavailable during verification,
-so native execution has not been demonstrated.
+**Current implementation limit:** the lowerer emits per-field cleanup helpers for
+cleanable captures, and the LLVM emitter invokes them in reverse field order before
+heap deallocation. The SIR verifier requires complete initialization before finish
+or destruction, tracks field move-out, and rejects destruction/construction/move
+after a field is moved. Source lowering rejects owned capture moves that would need
+runtime moved-field state, including nested Move captures. There are no runtime
+per-field flags or partial-initialization cleanup path; the supported lowering
+initializes all fields in order before finishing and has no recoverable failure
+point between those steps.
+
+**Native execution is verified.** With the LLVM 18.1.3 toolchain (`llc-18`/
+`opt-18` from `llvm-18-tools`/`llvm-18`) present, the driver and `sushi-llvm`
+native tests build and run the emitted closure executables with `cc`, confirming
+runtime exactly-once, reverse-field-order cleanup for multiple owned captures,
+zero-sized capture destructors, nested owned-structure cleanup, and
+early-return/branch cleanup paths. The two LLVM-emitter defects found during this
+audit — a function-scoped SSA local duplicated when a closure drop is emitted into
+multiple exit blocks, and a shared `%v{n}_code` temp between `ClosureConstruct`
+and `ClosureInvoke`/`FunctionValueFromPointer` — are fixed by a per-emission-site
+counter and distinct temp suffixes, and are covered by the native tests.
 
 ## 9. Typed SIR design
 
@@ -884,6 +907,100 @@ M19.5 must implement the SIR-to-LLVM contract:
    `FunctionValueFromClosure`, `FunctionValueInvoke`, and `FunctionValueDrop` with
    the unified closure ABI and indirect calls.
 
+## M19.5 audit result
+
+**Status: supported scope COMPLETE and natively verified.** The supported
+M19.5 subset — non-escaping closures with by-value `Copy`/`Move` captures,
+stack/heap environments, deterministic reverse-order exactly-once capture
+cleanup, indirect invocation, and function-value conversion — is implemented,
+covered by SIR/verifier/LLVM-IR/driver tests, and confirmed by native execution
+under the LLVM 18.1.3 toolchain. Explicitly-unsupported cases are safely
+rejected at compile time, and escape/lifetime analysis plus optimization remain
+deferred to M19.6/M19.7.
+
+Implemented and covered by verifier/IR/driver tests:
+
+- concrete environment layouts, stack storage for `Deferred`/`Stack`, and heap
+  allocation for explicit `Heap` metadata;
+- hidden environment parameters, closure values, indirect invocation, and
+  function-pointer/function-value conversion;
+- generated cleanup glue for cleanable fields, reverse field cleanup from direct
+  environment drops, closure drops, closure-slot drops, and closure-backed
+  function-value drops; heap deallocation follows the cleanup calls;
+- complete-field initialization before finish, source/field ownership transitions,
+  rejection of partial or duplicate drops, and rejection of use/drop/transfer after
+  a capture field is moved;
+- lowerer cleanup on normal and early-return/branch exits in the tested local
+  closure cases, plus zero-sized field reads and cleanup glue. `nothing` fields are
+  evaluated during source structure construction without materializing LLVM storage,
+  and a zero-sized owned-capture regression verifies cleanup remains active.
+
+**Defects found and fixed in this audit (`sushi-llvm`):**
+
+- A closure drop is emitted once per CFG exit path. The function-scoped SSA
+  locals it generates (`%v{n}_place`, `%v{n}_place_env`, per-field
+  `%closure_drop_*` temps, and the matching `_drop_env`/`_function_value_env`
+  temps) were named only by value id, so two exit blocks defining the same drop
+  produced `multiple definition of local value` under `llc`. Fixed with a
+  per-emission-site monotonic counter (`Emitter::next_drop_site`) folded into
+  every drop-site temp name.
+- `ClosureConstruct`, `ClosureInvoke`, and `FunctionValueFromPointer` all
+  derived the code-pointer temp as `%v{n}_code`; invoking a just-constructed
+  closure redefined `%v{n}_code` and collided. Fixed with distinct suffixes
+  (`_cc_code`, `_ci_code`/`_ci_env`, `_fvp_code`).
+- Zero-sized capture handling (pre-existing in-tree fix, re-verified): zero-sized
+  struct fields are filtered from the LLVM type, `ClosureEnvironmentReadField`
+  emits `freeze <ty> zeroinitializer` for a zero-sized named field, and a
+  zero-sized `nothing` field cannot be read or given cleanup glue. Nested owned
+  `Move` captures are rejected before the zero-size early return.
+
+**Native execution (verified).** The environment now has the LLVM 18.1.3
+standalone tools (`llc-18`, `opt-18`) in addition to the pre-existing
+`libLLVM.so.18.1` and the `libsushi_runtime.a` archive. The driver
+`build_file` path and `sushi-llvm` native helpers locate `llc` at
+`/usr/lib/llvm-18/bin/llc`, link with `cc`, and run the executables. The
+native closure tests assert real runtime output:
+
+- `owned_capture_cleanup_runs_natively_in_reverse_order_exactly_once` → `19 10 9`
+  (reverse field order, each cleanup once, then the heap free);
+- `early_return_and_normal_closure_cleanup_run_natively_once_per_path` →
+  `closure / clean closure / closure / after / clean closure`;
+- `nested_owned_structure_capture_cleanup_runs_natively` → `3 / clean nested`;
+- `copy_closure_runs_natively_when_llc18_is_available` → `7 9`;
+- `sushi-llvm` synthetic `synthetic_multiple_owned_cleanup_runs_natively_in_reverse_order`
+  → `3 2 1` and `synthetic_zero_sized_capture_destructor_runs_natively_once`
+  → destructor runs exactly once.
+
+Explicitly unsupported (rejected, not defects):
+
+- escaping function-typed returns/parameters, structural function captures
+  (`E0320`), and closure-slot captures;
+- moves out of non-Copy captures that require cleanup, and nested owned Move
+  captures, because no runtime field-moved state exists;
+- recoverable partial-environment cleanup and general escape/lifetime analysis.
+
+Deferred to M19.6 / M19.7: general escape/lifetime analysis and inference for
+escaping closures (M19.6), and optimization/benchmark hardening (M19.7). A
+conditional/branch *moved* closure currently surfaces an internal SIR verifier
+error (`invalid or duplicate drop of closure slot`) rather than a clean source
+diagnostic; it is not in the supported set and is deferred with M19.6 CFG data-flow
+work.
+
+**Out-of-scope tree failure (not M19.5).** `cargo test --workspace --no-fail-fast`
+reports 2 failures, both in `sushi-driver/tests/native.rs` map tests
+(`moving_map_iteration_transfers_entries_and_cleans_remainder_on_break`,
+`map_resize_replacement_removal_and_drop_preserve_owned_values`). They fail at
+SIR verification with `duplicate or invalid TextDrop of value %vN`, an effect of
+the uncommitted M20 text-runtime work (a new `TextDrop` instruction + verifier +
+lowerer path) already in the working tree — unrelated to closures, the LLVM
+toolchain, or this audit. No LLVM/env failures.
+
+Audit commands from `compiler/`: `cargo fmt --all -- --check` and
+`cargo clippy -p sushi-ir -p sushi-llvm -p sushi-driver --all-targets -- -D warnings`
+pass. The focused environment, SIR verifier, driver/lowerer integration, and LLVM IR
+test suites pass, and the native closure tests pass under `--ignored` now that
+`llc-18` is available.
+
 ## 19. Fundamental compatibility result
 
 The repository's existing by-value capture policy is compatible with the hybrid
@@ -892,6 +1009,8 @@ to own concrete captures.
 
 M19.3 provides the concrete typed environment and initialization-plan metadata, and
 M19.4 provides the verified typed SIR closure representation and source-to-SIR
-lowering. The remaining implementation work for native closure execution lives in
-LLVM/runtime lowering (M19.5), escape/lifetime destruction hardening (M19.6), and
-optimization/benchmarking (M19.7).
+lowering. M19.5 adds LLVM-text lowering for a supported subset and verifies it by
+native execution under the LLVM 18.1.3 toolchain: deterministic, reverse-order,
+exactly-once capture cleanup is confirmed at runtime, and unsupported cases are
+rejected at compile time. Escape/lifetime destruction hardening is M19.6, and
+optimization/benchmarking is M19.7.

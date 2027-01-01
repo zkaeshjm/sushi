@@ -330,6 +330,9 @@ fn eliminate_dead_code(function: &mut Function) -> usize {
                     Instruction::Copy { source, .. } => {
                         used.insert(*source);
                     }
+                    Instruction::TextClone { source, .. } => {
+                        used.insert(*source);
+                    }
                     Instruction::Unary { operand, .. } => {
                         used.insert(*operand);
                     }
@@ -348,6 +351,9 @@ fn eliminate_dead_code(function: &mut Function) -> usize {
                         used.extend(arguments.iter().copied());
                     }
                     Instruction::Drop { value } => {
+                        used.insert(*value);
+                    }
+                    Instruction::TextDrop { value } => {
                         used.insert(*value);
                     }
                     Instruction::Convert { value, .. } => {
@@ -530,6 +536,7 @@ fn eliminate_dead_code(function: &mut Function) -> usize {
                 | Instruction::ConstText { dest, .. }
                 | Instruction::ConstDecimal { dest, .. }
                 | Instruction::Copy { dest, .. }
+                | Instruction::TextClone { dest, .. }
                 | Instruction::Unary { dest, .. }
                 | Instruction::Binary { dest, .. }
                 | Instruction::Load { dest, .. }
@@ -542,6 +549,7 @@ fn eliminate_dead_code(function: &mut Function) -> usize {
                 | Instruction::Store { .. }
                 | Instruction::Call { .. }
                 | Instruction::Drop { .. }
+                | Instruction::TextDrop { .. }
                 | Instruction::MoveOut { .. }
                 | Instruction::Reinitialize { .. }
                 | Instruction::Borrow { .. }

@@ -11,5 +11,10 @@ authors.workspace = true
 sushi-hir.workspace = true
 sushi-ir = { path = "../sushi-ir" }
 
+[dev-dependencies]
+sushi-source.workspace = true
+sushi-syntax.workspace = true
+sushi-types.workspace = true
+
 [lints]
 workspace = true

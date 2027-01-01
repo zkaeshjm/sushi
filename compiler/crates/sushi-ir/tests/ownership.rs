@@ -158,6 +158,58 @@ fn verifier_rejects_use_after_destruction_and_duplicate_drops() {
 }
 
 #[test]
+fn text_clone_and_drop_are_typed_and_exactly_once() {
+    let mut builder = FunctionBuilder::new("text_ownership", Type::Nothing);
+    let text = builder.const_text("owned".to_owned());
+    let cloned = builder.fresh_value();
+    builder.emit(Instruction::TextClone {
+        dest: cloned,
+        source: text,
+    });
+    builder.emit(Instruction::TextDrop { value: cloned });
+    builder.terminate(Terminator::Return(None));
+    let verification = verify_module(&module(builder));
+    assert!(verification.is_ok(), "{:?}", verification.errors);
+
+    let mut builder = FunctionBuilder::new("duplicate_text_drop", Type::Nothing);
+    let text = builder.const_text("owned".to_owned());
+    builder.emit(Instruction::TextDrop { value: text });
+    builder.emit(Instruction::TextDrop { value: text });
+    builder.terminate(Terminator::Return(None));
+    let duplicate_drop_errors = errors(&module(builder));
+    assert!(
+        duplicate_drop_errors.contains("duplicate or invalid TextDrop"),
+        "{duplicate_drop_errors}"
+    );
+
+    let mut builder = FunctionBuilder::new("clone_after_text_drop", Type::Nothing);
+    let text = builder.const_text("already dropped".to_owned());
+    builder.emit(Instruction::TextDrop { value: text });
+    let cloned = builder.fresh_value();
+    builder.emit(Instruction::TextClone {
+        dest: cloned,
+        source: text,
+    });
+    builder.terminate(Terminator::Return(None));
+    let clone_after_drop_errors = errors(&module(builder));
+    assert!(
+        clone_after_drop_errors.contains("TextClone uses moved or destroyed value"),
+        "{clone_after_drop_errors}"
+    );
+
+    let mut builder = FunctionBuilder::new("copy_text", Type::Nothing);
+    let text = builder.const_text("not Copy".to_owned());
+    let copied = builder.fresh_value();
+    builder.emit(Instruction::Copy {
+        dest: copied,
+        source: text,
+    });
+    builder.terminate(Terminator::Return(None));
+    let copy_errors = errors(&module(builder));
+    assert!(copy_errors.contains("Text is non-Copy"), "{copy_errors}");
+}
+
+#[test]
 fn verifier_rejects_end_borrow_for_unknown_token_and_reinitializing_dead_field() {
     let mut builder = FunctionBuilder::new("tokens", Type::Nothing);
     let token = builder.const_truth(true);

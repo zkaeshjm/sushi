@@ -68,6 +68,9 @@ version = "0.1.0"
 dependencies = [
  "sushi-hir",
  "sushi-ir",
+ "sushi-source",
+ "sushi-syntax",
+ "sushi-types",
 ]
 
 [[package]]

@@ -137,6 +137,19 @@ fn llvm_type_rec(
     struct_generics: &BTreeMap<String, Vec<String>>,
     enums: &BTreeMap<String, EnumLayout>,
 ) -> Result<String, String> {
+    llvm_type_rec_at(ty, structs, struct_generics, enums, 0)
+}
+
+fn llvm_type_rec_at(
+    ty: &Type,
+    structs: &BTreeMap<String, Vec<Type>>,
+    struct_generics: &BTreeMap<String, Vec<String>>,
+    enums: &BTreeMap<String, EnumLayout>,
+    depth: u32,
+) -> Result<String, String> {
+    if depth > 64 {
+        return Err(format!("type `{ty}` is recursively sized"));
+    }
     Ok(match ty {
         Type::WholeNumber | Type::NaturalNumber => "i64".to_owned(),
         Type::SmallWholeNumber => "i32".to_owned(),
@@ -148,7 +161,7 @@ fn llvm_type_rec(
         }
         Type::Nothing => "void".to_owned(),
         Type::Borrowed(inner) | Type::Changing(inner) => {
-            llvm_type_rec(inner, structs, struct_generics, enums)?
+            llvm_type_rec_at(inner, structs, struct_generics, enums, depth + 1)?
         }
         Type::Option(_) | Type::Result(_, _) => {
             let variants = variants_for_type(enums, ty)
@@ -161,9 +174,32 @@ fn llvm_type_rec(
             {
                 let mut parts = Vec::new();
                 for field in &fields {
-                    parts.push(llvm_type_rec(field, structs, struct_generics, enums)?);
+                    // Zero-sized fields occupy no storage in the canonical
+                    // DataLayout, so they must not become LLVM struct fields
+                    // (and `nothing` would otherwise become an invalid `void`).
+                    let (size, _) = DataLayout::x86_64_sysv().type_size_align(
+                        field,
+                        structs,
+                        struct_generics,
+                        enums,
+                        depth + 1,
+                    )?;
+                    if size == 0 {
+                        continue;
+                    }
+                    parts.push(llvm_type_rec_at(
+                        field,
+                        structs,
+                        struct_generics,
+                        enums,
+                        depth + 1,
+                    )?);
                 }
-                format!("{{ {} }}", parts.join(", "))
+                if parts.is_empty() {
+                    "{}".to_owned()
+                } else {
+                    format!("{{ {} }}", parts.join(", "))
+                }
             } else if let Some(variants) = variants_for_type(enums, ty) {
                 llvm_enum_type(&variants, structs, struct_generics, enums)?
             } else {
@@ -207,6 +243,7 @@ struct Emitter {
     closure_slots: BTreeMap<ValueId, String>,
     function_values: BTreeMap<ValueId, bool>,
     environment_values: BTreeMap<ValueId, String>,
+    next_drop_site: u32,
 }
 
 impl Emitter {
@@ -220,6 +257,15 @@ impl Emitter {
 
     fn closure_environment_id_for_value(&self, value: ValueId) -> Option<String> {
         self.environment_values.get(&value).cloned()
+    }
+
+    /// A drop of a closure environment is emitted once per exit path, so the
+    /// function-scoped SSA temps it generates (field loads, extracted env
+    /// pointer) must be unique per emission site, not just per value.
+    fn next_drop_site(&mut self) -> u32 {
+        let site = self.next_drop_site;
+        self.next_drop_site += 1;
+        site
     }
 
     fn closure_field_llvm_index(
@@ -315,10 +361,11 @@ impl Emitter {
         for byte in bytes {
             let _ = write!(literal, "\\{:02X}", byte);
         }
-        literal.push_str("\\00");
-        let length = bytes.len() + 1;
+        let length = bytes.len();
+        let tagged_length =
+            (1_u64 << 63) | u64::try_from(length).expect("LLVM text literal length fits in u64");
         self.globals.push(format!(
-            "{name} = private unnamed_addr constant [{length} x i8] c\"{literal}\""
+            "{name} = private unnamed_addr constant {{ i64, [{length} x i8] }} {{ i64 {tagged_length}, [{length} x i8] c\"{literal}\" }}, align 8"
         ));
         (name, length)
     }
@@ -461,6 +508,7 @@ pub fn emit_module(module: &Module, entry_symbol: Option<&str>) -> Result<String
         closure_slots: BTreeMap::new(),
         function_values: BTreeMap::new(),
         environment_values: BTreeMap::new(),
+        next_drop_site: 0,
     };
     let mut functions = String::new();
     for function in &module.functions {
@@ -525,6 +573,10 @@ declare void @sushi_show_byte(i8)
 declare void @sushi_show_truth(i8)
 declare void @sushi_show_decimal(double)
 declare void @sushi_show_text(ptr)
+declare ptr @sushi_text_from_bytes(ptr, i64)
+declare i64 @sushi_text_byte_len(ptr)
+declare ptr @sushi_text_clone(ptr)
+declare void @sushi_text_drop(ptr)
 declare ptr @sushi_join_text(ptr, ptr)
 declare ptr @sushi_whole_to_text(i64)
 declare ptr @sushi_natural_to_text(i64)
@@ -592,6 +644,9 @@ impl Emitter {
                         types.insert(*dest, Type::Truth);
                     }
                     Instruction::ConstText { dest, .. } => {
+                        types.insert(*dest, Type::Text);
+                    }
+                    Instruction::TextClone { dest, .. } => {
                         types.insert(*dest, Type::Text);
                     }
                     Instruction::ConstDecimal { dest, .. } => {
@@ -860,6 +915,52 @@ impl Emitter {
         Ok(size)
     }
 
+    fn type_is_zero_sized(&self, ty: &Type) -> Result<bool, String> {
+        Ok(self.type_byte_size(ty)? == 0)
+    }
+
+    /// Maps a Sushi structure field index to the corresponding LLVM structure
+    /// field index after zero-sized fields were removed. Returns `None` for the
+    /// outer option when the type is not a named structure, and `Some(None)`
+    /// when the field itself is zero-sized (and therefore has no LLVM field).
+    fn struct_field_llvm_index(
+        &self,
+        ty: &Type,
+        field_index: u32,
+    ) -> Result<Option<Option<u32>>, String> {
+        let mut stripped = ty;
+        while let Type::Borrowed(inner) | Type::Changing(inner) = stripped {
+            stripped = inner;
+        }
+        let Type::Named { name, arguments } = stripped else {
+            return Ok(None);
+        };
+        let Some(fields) =
+            sushi_ir::struct_fields_for(&self.structs, &self.struct_generics, name, arguments)
+        else {
+            return Ok(None);
+        };
+        let field = fields.get(field_index as usize).ok_or_else(|| {
+            format!("structure `{stripped}` has no field {field_index} for LLVM lowering")
+        })?;
+        if self.type_byte_size(field)? == 0 {
+            return Ok(Some(None));
+        }
+        let llvm_index = fields.iter().take(field_index as usize).try_fold(
+            0u32,
+            |count, field| -> Result<u32, String> {
+                if self.type_byte_size(field)? == 0 {
+                    Ok(count)
+                } else {
+                    count
+                        .checked_add(1)
+                        .ok_or_else(|| "structure has too many LLVM fields".to_owned())
+                }
+            },
+        )?;
+        Ok(Some(Some(llvm_index)))
+    }
+
     fn collection_scratch_slots(&self, function: &Function) -> Result<Vec<(String, u64)>, String> {
         let mut slots: Vec<(String, u64)> = Vec::new();
         let mut add = |name: String, size: u64| {
@@ -948,7 +1049,14 @@ impl Emitter {
             if index > 0 || function.closure.is_some() {
                 parameters.push_str(", ");
             }
-            let _ = write!(parameters, "{} %v{}", self.llvm_type(ty)?, value.0);
+            let llvm_ty = self.llvm_type(ty)?;
+            if llvm_ty == "void" {
+                return Err(format!(
+                    "function `{}` parameter %v{} has zero-sized `nothing` type, which has no LLVM value representation",
+                    function.name, value.0
+                ));
+            }
+            let _ = write!(parameters, "{llvm_ty} %v{}", value.0);
         }
         let _ = writeln!(
             out,
@@ -1096,7 +1204,7 @@ impl Emitter {
                 let (global, length) = self.add_string(value.as_bytes());
                 let _ = writeln!(
                     out,
-                    "  %v{} = getelementptr inbounds [{length} x i8], ptr {global}, i64 0, i64 0",
+                    "  %v{} = getelementptr inbounds {{ i64, [{length} x i8] }}, ptr {global}, i32 0, i32 0",
                     dest.0
                 );
                 self.record(*dest, Type::Text);
@@ -1117,8 +1225,24 @@ impl Emitter {
                 }
                 let ty = self.value_ty(*source)?;
                 let llvm_ty = self.llvm_type(&ty)?;
+                if llvm_ty == "void" {
+                    return Err(
+                        "cannot copy a zero-sized `nothing` value in this native subset".to_owned(),
+                    );
+                }
                 let _ = writeln!(out, "  %v{} = freeze {llvm_ty} %v{}", dest.0, source.0);
                 self.record(*dest, ty);
+            }
+            Instruction::TextClone { dest, source } => {
+                let _ = writeln!(
+                    out,
+                    "  %v{} = call ptr @sushi_text_clone(ptr %v{})",
+                    dest.0, source.0
+                );
+                self.record(*dest, Type::Text);
+            }
+            Instruction::TextDrop { value } => {
+                let _ = writeln!(out, "  call void @sushi_text_drop(ptr %v{})", value.0);
             }
             Instruction::Alloca { dest, ty } => {
                 if matches!(ty, Type::Function { .. }) {
@@ -1128,6 +1252,12 @@ impl Emitter {
                     );
                 }
                 let llvm_ty = self.llvm_type(ty)?;
+                if llvm_ty == "void" {
+                    return Err(
+                        "cannot allocate storage for a zero-sized `nothing` value in this native subset"
+                            .to_owned(),
+                    );
+                }
                 let _ = writeln!(out, "  %v{} = alloca {llvm_ty}", dest.0);
                 self.record(*dest, Type::RawPointer(Box::new(ty.clone())));
             }
@@ -1140,13 +1270,30 @@ impl Emitter {
                     }
                 };
                 let llvm_ty = self.llvm_type(&inner)?;
-                let _ = writeln!(out, "  %v{} = load {llvm_ty}, ptr %v{}", dest.0, pointer.0);
+                if llvm_ty == "void" {
+                    return Err(
+                        "cannot load a zero-sized `nothing` value in this native subset".to_owned(),
+                    );
+                }
+                if self.type_is_zero_sized(&inner)? {
+                    let _ = writeln!(out, "  %v{} = freeze {llvm_ty} zeroinitializer", dest.0);
+                } else {
+                    let _ = writeln!(out, "  %v{} = load {llvm_ty}, ptr %v{}", dest.0, pointer.0);
+                }
                 self.record(*dest, inner);
             }
             Instruction::Store { pointer, value } => {
                 let value_ty = self.value_ty(*value)?;
                 let llvm_ty = self.llvm_type(&value_ty)?;
-                let _ = writeln!(out, "  store {llvm_ty} %v{}, ptr %v{}", value.0, pointer.0);
+                if llvm_ty == "void" {
+                    return Err(
+                        "cannot store a zero-sized `nothing` value in this native subset"
+                            .to_owned(),
+                    );
+                }
+                if !self.type_is_zero_sized(&value_ty)? {
+                    let _ = writeln!(out, "  store {llvm_ty} %v{}, ptr %v{}", value.0, pointer.0);
+                }
             }
             Instruction::Unary { dest, op, operand } => {
                 let ty = self.value_ty(*operand)?;
@@ -1403,11 +1550,23 @@ impl Emitter {
                 for argument in arguments {
                     let ty = self.value_ty(*argument)?;
                     let llvm_ty = self.llvm_type(&ty)?;
+                    if llvm_ty == "void" {
+                        return Err(format!(
+                            "call to `{symbol}` cannot pass zero-sized `nothing` argument %v{}",
+                            argument.0
+                        ));
+                    }
                     args.push(format!("{llvm_ty} %v{}", argument.0));
                 }
                 let return_ty = self.llvm_type(result)?;
                 let call = format!("call {return_ty} @{symbol}({})", args.join(", "));
                 if let Some(dest) = dest {
+                    if return_ty == "void" {
+                        return Err(format!(
+                            "call to `{symbol}` returns `nothing` and cannot bind destination %v{}",
+                            dest.0
+                        ));
+                    }
                     let _ = writeln!(out, "  %v{} = {call}", dest.0);
                     self.record(*dest, result.clone());
                 } else {
@@ -1420,13 +1579,31 @@ impl Emitter {
                     return Err("move-out from non-pointer value".to_owned());
                 };
                 let llvm_ty = self.llvm_type(&inner)?;
-                let _ = writeln!(out, "  %v{} = load {llvm_ty}, ptr %v{}", dest.0, pointer.0);
+                if llvm_ty == "void" {
+                    return Err(
+                        "cannot move out a zero-sized `nothing` value in this native subset"
+                            .to_owned(),
+                    );
+                }
+                if self.type_is_zero_sized(&inner)? {
+                    let _ = writeln!(out, "  %v{} = freeze {llvm_ty} zeroinitializer", dest.0);
+                } else {
+                    let _ = writeln!(out, "  %v{} = load {llvm_ty}, ptr %v{}", dest.0, pointer.0);
+                }
                 self.record(*dest, *inner);
             }
             Instruction::Reinitialize { pointer, value } => {
                 let value_ty = self.value_ty(*value)?;
                 let llvm_ty = self.llvm_type(&value_ty)?;
-                let _ = writeln!(out, "  store {llvm_ty} %v{}, ptr %v{}", value.0, pointer.0);
+                if llvm_ty == "void" {
+                    return Err(
+                        "cannot reinitialize storage with a zero-sized `nothing` value in this native subset"
+                            .to_owned(),
+                    );
+                }
+                if !self.type_is_zero_sized(&value_ty)? {
+                    let _ = writeln!(out, "  store {llvm_ty} %v{}, ptr %v{}", value.0, pointer.0);
+                }
             }
             Instruction::Borrow { dest, pointer, .. } => {
                 let pointer_ty = self.value_ty(*pointer)?;
@@ -1658,12 +1835,29 @@ impl Emitter {
                 let Type::RawPointer(inner) = base_ty else {
                     return Err("field pointer base is not a pointer".to_owned());
                 };
-                let struct_ty = self.llvm_type(&inner)?;
-                let _ = writeln!(
-                    out,
-                    "  %v{} = getelementptr inbounds {struct_ty}, ptr %v{}, i32 0, i32 {}",
-                    dest.0, base.0, index
-                );
+                match self.struct_field_llvm_index(&inner, *index)? {
+                    Some(Some(llvm_index)) => {
+                        let struct_ty = self.llvm_type(&inner)?;
+                        let _ = writeln!(
+                            out,
+                            "  %v{} = getelementptr inbounds {struct_ty}, ptr %v{}, i32 0, i32 {llvm_index}",
+                            dest.0, base.0
+                        );
+                    }
+                    Some(None) => {
+                        // Zero-sized fields have no LLVM struct field or storage;
+                        // keep a valid pointer value for pointer-only operations.
+                        let _ = writeln!(out, "  %v{} = freeze ptr %v{}", dest.0, base.0);
+                    }
+                    None => {
+                        let struct_ty = self.llvm_type(&inner)?;
+                        let _ = writeln!(
+                            out,
+                            "  %v{} = getelementptr inbounds {struct_ty}, ptr %v{}, i32 0, i32 {}",
+                            dest.0, base.0, index
+                        );
+                    }
+                }
                 self.record(*dest, Type::RawPointer(Box::new(field_ty.clone())));
             }
             Instruction::ListNew { dest, element } => {
@@ -2208,24 +2402,9 @@ impl Emitter {
                 let field = metadata.fields.get(*field_index as usize).ok_or_else(|| {
                     format!("closure environment `{environment_id}` field {field_index} is missing")
                 })?;
-                if field.size == 0 {
-                    return Ok(());
-                }
-                let llvm_field_ty = self.llvm_type(&field.ty)?;
-                let env_name = self.closure_environment_name(&environment_id);
-                let field_ptr = format!("%v{}_env_field{}", environment.0, field_index);
-                let llvm_index = self
-                    .closure_field_llvm_index(&environment_id, *field_index as usize)?
-                    .ok_or_else(|| {
-                        format!(
-                            "closure environment `{environment_id}` field {field_index} has no LLVM index"
-                        )
-                    })?;
-                let _ = writeln!(
-                    out,
-                    "  {field_ptr} = getelementptr inbounds %{env_name}, ptr %v{}, i32 0, i32 {llvm_index}",
-                    environment.0
-                );
+                let field_size = field.size;
+                let field_ty = field.ty.clone();
+                let llvm_field_ty = self.llvm_type(&field_ty)?;
                 match source {
                     sushi_ir::ClosureCaptureSource::Value(value) => {
                         let value_llvm_ty = self.llvm_type(&self.value_ty(*value)?)?;
@@ -2234,9 +2413,26 @@ impl Emitter {
                         {
                             return Err(format!(
                                 "closure move capture field type `{}` does not match source type `{value_llvm_ty}`",
-                                field.ty
+                                field_ty
                             ));
                         }
+                        if field_size == 0 {
+                            return Ok(());
+                        }
+                        let env_name = self.closure_environment_name(&environment_id);
+                        let field_ptr = format!("%v{}_env_field{}", environment.0, field_index);
+                        let llvm_index = self
+                            .closure_field_llvm_index(&environment_id, *field_index as usize)?
+                            .ok_or_else(|| {
+                                format!(
+                                    "closure environment `{environment_id}` field {field_index} has no LLVM index"
+                                )
+                            })?;
+                        let _ = writeln!(
+                            out,
+                            "  {field_ptr} = getelementptr inbounds %{env_name}, ptr %v{}, i32 0, i32 {llvm_index}",
+                            environment.0
+                        );
                         let _ = writeln!(
                             out,
                             "  store {llvm_field_ty} %v{}, ptr {field_ptr}",
@@ -2244,8 +2440,8 @@ impl Emitter {
                         );
                     }
                     sushi_ir::ClosureCaptureSource::EnclosingField {
-                        environment,
-                        field_index,
+                        environment: source_environment,
+                        field_index: source_field_index,
                     } => {
                         if *operation == ClosureCaptureOperation::Move {
                             return Err(
@@ -2254,52 +2450,72 @@ impl Emitter {
                             );
                         }
                         let source_env_id = self
-                            .closure_environment_id_for_value(*environment)
+                            .closure_environment_id_for_value(*source_environment)
                             .ok_or_else(|| {
                                 format!(
                                     "cannot determine nested source environment for %v{}",
-                                    environment.0
+                                    source_environment.0
                                 )
                             })?;
-                        let source_metadata = self
+                        let source_field = self
                             .closure_environments
                             .get(&source_env_id)
-                            .ok_or_else(|| {
-                                format!("missing nested source environment `{source_env_id}`")
-                            })?;
-                        let source_field = source_metadata
-                            .fields
-                            .get(*field_index as usize)
+                            .and_then(|metadata| metadata.fields.get(*source_field_index as usize))
                             .ok_or_else(|| {
                                 format!(
-                                    "nested source environment `{source_env_id}` field {field_index} is missing"
+                                    "nested source environment `{source_env_id}` field {source_field_index} is missing"
                                 )
                             })?;
-                        if source_field.ty != field.ty {
+                        if source_field.ty != field_ty {
                             return Err(format!(
-                                "nested closure capture field type `{}` does not match destination type `{}`",
-                                source_field.ty, field.ty
+                                "nested closure capture field type `{}` does not match destination type `{field_ty}`",
+                                source_field.ty
                             ));
                         }
-                        if source_field.size == 0 {
+                        if source_field.size != field_size {
+                            return Err(format!(
+                                "nested closure capture field size {} does not match destination size {field_size}",
+                                source_field.size
+                            ));
+                        }
+                        if field_size == 0 {
                             return Ok(());
                         }
-                        let source_name = self.closure_environment_name(&source_env_id);
-                        let source_llvm_index = self
-                            .closure_field_llvm_index(&source_env_id, *field_index as usize)?
+                        let env_name = self.closure_environment_name(&environment_id);
+                        let field_ptr = format!("%v{}_env_field{}", environment.0, field_index);
+                        let llvm_index = self
+                            .closure_field_llvm_index(&environment_id, *field_index as usize)?
                             .ok_or_else(|| {
                                 format!(
-                                    "nested source field {field_index} in `{source_env_id}` has no LLVM field"
+                                    "closure environment `{environment_id}` field {field_index} has no LLVM index"
                                 )
                             })?;
-                        let source_ptr = format!("%v{}_nested_field{}", environment.0, field_index);
+                        let _ = writeln!(
+                            out,
+                            "  {field_ptr} = getelementptr inbounds %{env_name}, ptr %v{}, i32 0, i32 {llvm_index}",
+                            environment.0
+                        );
+                        let source_name = self.closure_environment_name(&source_env_id);
+                        let source_llvm_index = self
+                            .closure_field_llvm_index(&source_env_id, *source_field_index as usize)?
+                            .ok_or_else(|| {
+                                format!(
+                                    "nested source field {source_field_index} in `{source_env_id}` has no LLVM field"
+                                )
+                            })?;
+                        let source_ptr = format!(
+                            "%v{}_nested_field{}_{}",
+                            environment.0, field_index, source_field_index
+                        );
                         let _ = writeln!(
                             out,
                             "  {source_ptr} = getelementptr inbounds %{source_name}, ptr %v{}, i32 0, i32 {source_llvm_index}",
-                            environment.0
+                            source_environment.0
                         );
-                        let source_value =
-                            format!("%v{}_nested_value{}", environment.0, field_index);
+                        let source_value = format!(
+                            "%v{}_nested_value{}_{}",
+                            environment.0, field_index, source_field_index
+                        );
                         let _ = writeln!(
                             out,
                             "  {source_value} = load {llvm_field_ty}, ptr {source_ptr}"
@@ -2350,7 +2566,14 @@ impl Emitter {
                         "closure environment `{environment_id}` field {field_index} type mismatch"
                     ));
                 }
+                let llvm_ty = self.llvm_type(field_ty)?;
                 if field.size == 0 {
+                    if llvm_ty == "void" {
+                        return Err(format!(
+                            "closure environment `{environment_id}` field {field_index} has zero-sized `nothing` type and cannot be read as a value"
+                        ));
+                    }
+                    let _ = writeln!(out, "  %v{} = freeze {llvm_ty} zeroinitializer", dest.0);
                     self.record(*dest, field_ty.clone());
                     return Ok(());
                 }
@@ -2368,7 +2591,6 @@ impl Emitter {
                     "  {field_ptr} = getelementptr inbounds %{env_name}, ptr %v{}, i32 0, i32 {llvm_index}",
                     environment.0
                 );
-                let llvm_ty = self.llvm_type(field_ty)?;
                 let _ = writeln!(out, "  %v{} = load {llvm_ty}, ptr {field_ptr}", dest.0);
                 self.record(*dest, field_ty.clone());
             }
@@ -2401,10 +2623,11 @@ impl Emitter {
                     .ok_or_else(|| {
                         format!("missing closure environment metadata `{environment_id}`")
                     })?;
+                let site = self.next_drop_site();
                 self.emit_closure_environment_cleanup(
                     &environment_id,
                     &format!("%v{}", environment.0),
-                    &format!("env_{}", environment.0),
+                    &format!("env_{}_s{}", environment.0, site),
                     out,
                 )?;
                 if matches!(
@@ -2434,7 +2657,7 @@ impl Emitter {
                     ));
                 }
                 let body = mangle_symbol(&metadata.body_symbol);
-                let with_code = format!("%v{}_code", dest.0);
+                let with_code = format!("%v{}_cc_code", dest.0);
                 let _ = writeln!(
                     out,
                     "  {with_code} = insertvalue {{ ptr, ptr }} zeroinitializer, ptr @{body}, 0"
@@ -2464,8 +2687,8 @@ impl Emitter {
                     .get(&definition)
                     .cloned()
                     .ok_or_else(|| format!("missing closure definition `{definition}`"))?;
-                let code = format!("%v{}_code", closure.0);
-                let env = format!("%v{}_env", closure.0);
+                let code = format!("%v{}_ci_code", closure.0);
+                let env = format!("%v{}_ci_env", closure.0);
                 let _ = writeln!(
                     out,
                     "  {code} = extractvalue {{ ptr, ptr }} %v{}, 0",
@@ -2484,6 +2707,12 @@ impl Emitter {
                 let return_ty = self.llvm_type(result)?;
                 let call = format!("call {return_ty} {code}({})", args.join(", "));
                 if let Some(dest) = dest {
+                    if return_ty == "void" {
+                        return Err(format!(
+                            "closure invoke `{definition}` returns `nothing` and cannot bind destination %v{}",
+                            dest.0
+                        ));
+                    }
                     let _ = writeln!(out, "  %v{} = {call}", dest.0);
                     self.record(*dest, result.clone());
                 } else {
@@ -2515,11 +2744,12 @@ impl Emitter {
                         closure.0
                     )
                 })?;
+                let site = self.next_drop_site();
                 let metadata = self
                     .closure_definitions
                     .get(&definition)
                     .ok_or_else(|| format!("missing closure definition `{definition}`"))?;
-                let env = format!("%v{}_drop_env", closure.0);
+                let env = format!("%v{}_drop_env_s{}", closure.0, site);
                 let _ = writeln!(
                     out,
                     "  {env} = extractvalue {{ ptr, ptr }} %v{}, 1",
@@ -2534,7 +2764,7 @@ impl Emitter {
                 self.emit_closure_environment_cleanup(
                     &metadata.environment_id,
                     &env,
-                    &format!("closure_{}", closure.0),
+                    &format!("closure_{}_s{}", closure.0, site),
                     out,
                 )?;
                 if matches!(
@@ -2613,12 +2843,13 @@ impl Emitter {
                         pointer.0
                     )
                 })?;
+                let site = self.next_drop_site();
                 let metadata = self
                     .closure_definitions
                     .get(&definition)
                     .ok_or_else(|| format!("missing closure definition `{definition}`"))?;
-                let env = format!("%v{}_place_env", pointer.0);
-                let closure = format!("%v{}_place", pointer.0);
+                let env = format!("%v{}_place_env_s{}", pointer.0, site);
+                let closure = format!("%v{}_place_s{}", pointer.0, site);
                 let _ = writeln!(
                     out,
                     "  {closure} = load {{ ptr, ptr }}, ptr %v{}_slot",
@@ -2634,7 +2865,7 @@ impl Emitter {
                 self.emit_closure_environment_cleanup(
                     &metadata.environment_id,
                     &env,
-                    &format!("slot_{}", pointer.0),
+                    &format!("slot_{}_s{}", pointer.0, site),
                     out,
                 )?;
                 if matches!(
@@ -2650,7 +2881,7 @@ impl Emitter {
                 self.record(*dest, Type::RawPointer(Box::new(Type::Nothing)));
             }
             Instruction::FunctionValueFromPointer { dest, pointer } => {
-                let code = format!("%v{}_code", dest.0);
+                let code = format!("%v{}_fvp_code", dest.0);
                 let _ = writeln!(
                     out,
                     "  {code} = insertvalue {{ ptr, ptr }} zeroinitializer, ptr %v{}, 0",
@@ -2709,6 +2940,12 @@ impl Emitter {
                 let return_ty = self.llvm_type(result)?;
                 let call = format!("call {return_ty} {code}({})", args.join(", "));
                 if let Some(dest) = dest {
+                    if return_ty == "void" {
+                        return Err(format!(
+                            "function value invoke returns `nothing` and cannot bind destination %v{}",
+                            dest.0
+                        ));
+                    }
                     let _ = writeln!(out, "  %v{} = {call}", dest.0);
                     self.record(*dest, result.clone());
                 } else {
@@ -2719,15 +2956,16 @@ impl Emitter {
                 if !self.function_values.get(value).copied().unwrap_or(false) {
                     return Ok(());
                 }
-                let definition = self.closure_values.get(value).ok_or_else(|| {
+                let definition = self.closure_values.get(value).cloned().ok_or_else(|| {
                     format!(
                         "closure-backed function value %v{} has no concrete definition",
                         value.0
                     )
                 })?;
+                let site = self.next_drop_site();
                 let metadata = self
                     .closure_definitions
-                    .get(definition)
+                    .get(&definition)
                     .ok_or_else(|| format!("missing closure definition `{definition}`"))?;
                 let environment = self
                     .closure_environments
@@ -2735,7 +2973,7 @@ impl Emitter {
                     .ok_or_else(|| {
                         format!("missing closure environment `{}`", metadata.environment_id)
                     })?;
-                let env = format!("%v{}_function_value_env", value.0);
+                let env = format!("%v{}_function_value_env_s{}", value.0, site);
                 let _ = writeln!(
                     out,
                     "  {env} = extractvalue {{ ptr, ptr }} %v{}, 1",
@@ -2744,7 +2982,7 @@ impl Emitter {
                 self.emit_closure_environment_cleanup(
                     &metadata.environment_id,
                     &env,
-                    &format!("function_value_{}", value.0),
+                    &format!("function_value_{}_s{}", value.0, site),
                     out,
                 )?;
                 if matches!(
@@ -2957,7 +3195,14 @@ impl Emitter {
             Terminator::Return(value) => match value {
                 Some(value) => {
                     let ty = self.value_ty(*value)?;
-                    let _ = writeln!(out, "  ret {} %v{}", self.llvm_type(&ty)?, value.0);
+                    let llvm_ty = self.llvm_type(&ty)?;
+                    if llvm_ty == "void" {
+                        return Err(
+                            "cannot return a zero-sized `nothing` value in this native subset"
+                                .to_owned(),
+                        );
+                    }
+                    let _ = writeln!(out, "  ret {llvm_ty} %v{}", value.0);
                 }
                 None => out.push_str("  ret void\n"),
             },

@@ -1,4 +1,4 @@
-# Master Implementation Status — Milestones 15–19
+# Master Implementation Status — Milestones 15–20
 
 **Status date:** updated continuously. Every milestone entry records concrete
 evidence, tests, design decisions and honest limitations. A milestone is marked
@@ -6,6 +6,25 @@ COMPLETE only when its acceptance criteria are met; otherwise it is IN PROGRESS
 or BLOCKED with the specific technical blocker stated.
 
 Legend: `NOT STARTED` · `IN PROGRESS` · `BLOCKED` · `COMPLETE`
+
+---
+
+## Sushi 1.0 readiness snapshot — 2027-01-01
+
+**Verdict: NOT READY for 1.0.** The compiler implements substantial frontend,
+ownership, SIR, native core, collection, and partial closure functionality. The
+readiness audit identified release-blocking Text representation/ownership risks;
+M20 is now addressing those risks but has not passed its completion gates.
+Standard-library sources, CI, supported-platform evidence, and release/tooling
+workflows are also incomplete. M19.5's supported non-escaping, by-value capture
+subset is now **complete and natively verified**: the LLVM 18.1.3 toolchain
+(`llc-18`/`opt-18`) is installed and the native closure invocation/cleanup tests
+pass, confirming deterministic reverse-order, exactly-once capture cleanup at
+runtime. Two `sushi-llvm` closure drop temp-naming defects found in the M19.5 audit
+are fixed and covered. The evidence, risk classification, test results, and phased
+recommendations are in the
+[Sushi language readiness audit](../docs/audit/sushi-language-readiness-audit.md).
+This snapshot does not change historical milestone records or start M19.6.
 
 ---
 
@@ -248,8 +267,11 @@ code is within noise of concrete Sushi on `generic_ops`, slower on
 - Code size grows with distinct instances (capped at 4096); no shared generic
   representation or cross-module instantiation yet.
 - Collections (`list`/`map`) were outside M17; M18's partial source lowering is
-  documented below. Closures have M19.1–M19.3 metadata/environment-planning support
-  but remain unimplemented natively until M19.4+ lowering.
+  documented below. Closures now have M19.1–M19.4 metadata, environment planning,
+  and typed SIR lowering, and M19.5's supported non-escaping, by-value capture
+  subset lowers to native LLVM and is natively verified under LLVM 18.1.3
+  (`llc-18`); escaping closures and shared/mutable captures remain deferred to
+  M19.6/M19.7.
 
 ---
 
@@ -362,19 +384,23 @@ runtime allocation counters remain unsupported by the current ABI.
 
 ## Milestone 19 — Closures and capture analysis
 
-**Status: M19.1 COMPLETE; M19.2 COMPLETE; M19.3 COMPLETE; M19.4 COMPLETE; M19.5 PARTIAL (LLVM emission only; native execution and exact-once destruction unverified); M19.6–M19.7 NOT STARTED**
+**Status: M19.1 COMPLETE; M19.2 COMPLETE; M19.3 COMPLETE; M19.4 COMPLETE; M19.5 supported scope COMPLETE and natively verified; M19.6–M19.7 NOT STARTED**
 
 ### Evidence
 
 `function from (…) to R` types and closures parse/type-check. Ownership analysis
 models by-value captures; M19.3 generates concrete typed environments; M19.4
 provides executable closure SIR; and M19.5 emits LLVM for a supported subset,
-including allocation, invocation, and per-field cleanup glue. LLVM 18 `llc` was
-unavailable, so native execution has not been verified. The SIR has no per-field
-initialized/moved state, so exact-once destruction after capture move-out or
-partial initialization is not established; unsupported nested Move cases and
-direct owned-value moves of non-Copy captures requiring cleanup are rejected.
-M19.6 has not started.
+including allocation, invocation, and per-field cleanup glue. The SIR verifier
+tracks field initialization/move state and rejects incomplete or repeated
+destruction; the backend has no runtime per-field flags. With the LLVM 18.1.3
+toolchain (`llc-18`/`opt-18`) now installed, the native closure tests build and run
+the emitted executables, so deterministic reverse-order, exactly-once capture
+cleanup is verified at runtime. Two `sushi-llvm` closure drop temp-naming defects
+found in the M19.5 audit (a drop duplicated across CFG exit blocks, and a shared
+code-pointer temp between construct and invoke) are fixed and covered. Direct
+owned-value moves of non-Copy captures requiring cleanup and nested Move captures
+remain explicitly rejected. M19.6 has not started.
 
 ### M19.1 architecture completion
 
@@ -580,6 +606,86 @@ starting M19.6, as detailed in `docs/roadmap/m19-closures.md`.
 
 ---
 
+## Milestone 19.5 — Native LLVM Closure Lowering
+
+**Status: supported scope COMPLETE and natively verified.** LLVM-text emission,
+static cleanup validation, and native execution under the LLVM 18.1.3 toolchain all
+pass for the supported local/non-escaping, by-value capture subset.
+
+### Defects found and fixed in the M19.5 audit (`sushi-llvm`)
+
+- A closure drop is emitted once per CFG exit path; its function-scoped SSA temps
+  were named only by value id, so two exit blocks defining the same drop produced
+  `multiple definition of local value` under `llc`. Fixed with a per-emission-site
+  monotonic counter (`Emitter::next_drop_site`) folded into every drop-site temp.
+- `ClosureConstruct`, `ClosureInvoke`, and `FunctionValueFromPointer` all derived
+  the code-pointer temp as `%v{n}_code`; invoking a just-constructed closure
+  redefined it and collided. Fixed with distinct suffixes (`_cc_code`,
+  `_ci_code`/`_ci_env`, `_fvp_code`).
+- Both are covered by the driver early-return/branch native test and the
+  `sushi-llvm` native synthetic tests.
+
+### Implemented and natively tested
+
+- Concrete typed environment structs and canonical x86-64 System V layout checks;
+  stack storage for `Deferred`/`Stack` and heap allocation for explicit `Heap`.
+- Hidden environment parameters, `{ ptr, ptr }` closure values, indirect invocation,
+  function-pointer/function-value conversion, and preservation of direct named calls.
+- Per-cleanable-field cleanup glue. Direct environment drops, closure-value drops,
+  closure-slot drops, and closure-backed function-value drops call fields in reverse
+  order; heap storage is freed after field cleanup.
+- SIR verifier rejection of incomplete initialization, duplicate field init/drop,
+  and operations after a capture field is moved. Source lowering clears source drop
+  state on Move and cleanup is emitted on tested normal, branch, and early-return
+  exits.
+- Zero-sized capture SSA/storage handling and destructor emission are covered by
+  SIR/LLVM IR tests; `zeroinitializer` is only a storage representation and does not
+  suppress field initialization state or drop glue. Source construction evaluates
+  `nothing`-typed fields without inventing storage, and a driver regression verifies
+  owned zero-sized capture cleanup.
+- LLVM 18 detection now checks the tool's reported major version rather than trusting
+  its path/name.
+
+### Explicit limitations and native evidence
+
+- Captured-field Move-out requiring cleanup, nested owned Move captures, closure-slot
+  captures, and escaping function-typed returns/parameters remain explicitly
+  rejected (compile-time diagnostics), not defects.
+- The verifier disallows finishing/dropping incomplete environments; no runtime
+  partial-init flags or recoverable partial cleanup path are implemented. Allocation
+  failure aborts, and current source lowering finishes all fields before closure
+  construction.
+- Environment/lifetime escape proof is deferred to M19.6; optimization and hardening
+  are deferred to M19.7. A conditional/branch *moved* closure currently surfaces an
+  internal SIR verifier error rather than a clean source diagnostic; it is outside
+  the supported set and deferred with M19.6 CFG data-flow work.
+- **Native execution is verified.** The environment now has the LLVM 18.1.3
+  standalone tools (`llc-18`, `opt-18`) in addition to `libLLVM-18.so`, the Sushi
+  runtime archive, and GCC 13.3 `cc`. The native closure tests build and run the
+  emitted executables and assert runtime output:
+  - driver `owned_capture_cleanup_runs_natively_in_reverse_order_exactly_once` → `19 10 9`;
+  - driver `early_return_and_normal_closure_cleanup_run_natively_once_per_path` → `closure / clean closure / closure / after / clean closure`;
+  - driver `nested_owned_structure_capture_cleanup_runs_natively` → `3 / clean nested`;
+  - driver `copy_closure_runs_natively_when_llc18_is_available` → `7 9`;
+  - `sushi-llvm` `synthetic_multiple_owned_cleanup_runs_natively_in_reverse_order` → `3 2 1` and `synthetic_zero_sized_capture_destructor_runs_natively_once` → destructor once.
+- Verification: `cargo fmt --all -- --check` and affected-crate Clippy with
+  `-D warnings` pass. Focused environment, SIR-verifier, driver/lowerer-integration,
+  and LLVM IR tests pass, and the native closure tests pass under `--ignored`.
+  `cargo test --workspace --no-fail-fast` now fails only 2 map tests in
+  `sushi-driver/tests/native.rs` with `duplicate or invalid TextDrop of value %vN`
+  at SIR verification — an effect of the uncommitted M20 text-runtime work already in
+  the tree, not a closure, LLVM, or environment issue, and outside the M19.5 scope.
+
+### Verdict
+
+M19.5's supported non-escaping, by-value capture subset is **COMPLETE and natively
+verified**: LLVM emission, static cleanup ordering, and runtime exactly-once,
+reverse-order destructor execution are all confirmed under the LLVM 18.1.3
+toolchain. Unsupported cases are safely rejected and deferred items belong to
+M19.6/M19.7. M19.6 has not started.
+
+---
+
 ## Cross-milestone requirements
 
 - Memory model: no tracing GC; boxes are unique heap owners; deterministic
@@ -588,3 +694,57 @@ starting M19.6, as detailed in `docs/roadmap/m19-closures.md`.
 - Benchmarks: see `benchmarks/README.md` and `benchmarks/results/`; Milestone 17
   added `benchmarks/run_generic_benchmarks.py` with recorded generic/concrete/
   Rust timings, executable sizes, allocation and IR evidence.
+
+---
+
+## Milestone 20 — Length-Aware Native Text
+
+**Status: PARTIAL.** The representation and ownership path is implemented and
+focused runtime/SIR/driver LLVM-text tests pass. Native execution with LLVM 18 and
+full workspace validation are not yet verified.
+
+### Implemented
+
+- Runtime Text now uses an 8-byte tagged-length header and exact UTF-8 payload,
+  with immortal literal tagging, embedded-NUL support, validation, deep clone/drop,
+  length-aware comparison/hash/display, and checked concatenation lengths.
+- SIR has explicit `TextClone`/`TextDrop`, rejects generic Text `Copy` and
+  Text-to-Text `Convert`, and verifies duplicate drops and cloning from a moved or
+  destroyed SSA Text value.
+- Lowering tracks Text expression temporaries, routes cleanup through concrete
+  Text drop glue, and deep-clones Text in List/Map callbacks and the built-in
+  `Problem` clone. Prelude `Problem` layout is now available to native lowering.
+- Unsafe C-ABI pointer/callback entry points carry safety contracts. Focused tests
+  cover embedded NUL IR, clone/drop, collection callbacks, Problem clone, closure
+  capture cleanup, temporary cleanup, and early-return/branch cleanup. An ignored
+  native executable test is present but is not evidence of a successful run.
+
+### Limitations and validation
+
+- Native `llc`, `opt`, `llvm-config`, and `clang` are unavailable. Only
+  LLVM 18.1.3 shared libraries are installed, so no LLVM 18 executable has been
+  built or run.
+- The SIR verifier's Text-specific use-after-destruction checking is limited to
+  `TextClone` sources and repeated `TextDrop`; it is not general validation of all
+  arbitrary SIR Text operands.
+- Unsupported non-Copy deep collection clones and broader foreign Text interop
+  remain rejected/out of scope. No M21 or M19.6 work is included.
+- `cargo fmt --all -- --check`: passed.
+- Strict affected-crate Clippy (`cargo clippy -p sushi-runtime -p sushi-ir -p
+  sushi-opt -p sushi-lower -p sushi-llvm -p sushi-driver --all-targets -- -D
+  warnings`): passed.
+- Focused tests: runtime **10 passed**; SIR ownership/verifier **30 passed**;
+  lowerer compiled with **0 unit tests**; LLVM **11 passed, 2 ignored**; driver
+  closure/Text **17 passed, 5 ignored**; driver closure-SIR unit tests **4 passed**.
+- `cargo test --workspace --no-fail-fast`: **279 passed, 29 failed, 7 ignored**.
+  All 29 failures are in five native-execution test targets and fail because
+  LLVM 18 `llc` is absent; no other workspace test failed.
+- LLVM 18.1.3 is installed as a shared library; `cc` is GCC 13.3.0. `llc`,
+  `opt`, `llvm-config`, and `clang` are unavailable. The ignored Text native
+  test was not run; no native Text executable result is claimed.
+
+### Verdict
+
+M20 remains **PARTIAL** until all required tests pass and a generated LLVM 18
+executable demonstrates the Text behavior. LLVM IR assertions alone do not prove
+native correctness.

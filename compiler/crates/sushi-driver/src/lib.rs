@@ -328,10 +328,37 @@ pub fn emit_llvm_ir(input: &Path) -> Result<String, String> {
     sushi_llvm::emit_module(&ir, entry.as_deref())
 }
 
+fn is_llvm_18_version(output: &str) -> bool {
+    output.lines().any(|line| {
+        let Some(version) = line.split("LLVM version ").nth(1) else {
+            return false;
+        };
+        version
+            .split(|character: char| !character.is_ascii_digit())
+            .next()
+            .and_then(|major| major.parse::<u32>().ok())
+            == Some(18)
+    })
+}
+
+fn is_llvm_18_tool(path: &Path) -> bool {
+    Command::new(path)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| {
+            if !output.status.success() {
+                return false;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            is_llvm_18_version(&stdout) || is_llvm_18_version(&stderr)
+        })
+}
+
 fn find_llc() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("SUSHI_LLC") {
         let path = PathBuf::from(path);
-        if path.is_file() {
+        if path.is_file() && is_llvm_18_tool(&path) {
             return Some(path);
         }
     }
@@ -343,13 +370,13 @@ fn find_llc() -> Option<PathBuf> {
     ];
     for candidate in candidates {
         if candidate.is_absolute() {
-            if candidate.is_file() {
+            if candidate.is_file() && is_llvm_18_tool(&candidate) {
                 return Some(candidate);
             }
         } else if let Ok(path) = std::env::var("PATH") {
             for directory in std::env::split_paths(&path) {
                 let full = directory.join(&candidate);
-                if full.is_file() {
+                if full.is_file() && is_llvm_18_tool(&full) {
                     return Some(full);
                 }
             }
@@ -466,6 +493,14 @@ mod closure_sir_tests {
     use super::*;
     use sushi_ir::{ClosureCaptureOperation, ClosureCaptureSource, Instruction};
 
+    #[test]
+    fn llvm_tool_detection_requires_major_version_18() {
+        assert!(is_llvm_18_version("LLVM version 18.1.8\n"));
+        assert!(is_llvm_18_version("Debian LLVM version 18.1.8\n"));
+        assert!(!is_llvm_18_version("LLVM version 17.0.6\n"));
+        assert!(!is_llvm_18_version("LLVM version 118.0.0\n"));
+    }
+
     fn lower_source(name: &str, source: &str) -> (sushi_ir::Module, String) {
         let dir =
             std::env::temp_dir().join(format!("sushi-closure-sir-{}-{name}", std::process::id()));
@@ -507,7 +542,7 @@ define main giving nothing
     remember copy_cb = taking value as whole number giving value multiplied by factor
     show copy_cb(factor)
     remember message as text = \"hello\"
-    remember move_cb = taking giving message
+    remember move_cb = taking giving clone(message)
     show move_cb()
 end
 ";
@@ -569,8 +604,8 @@ end
     #[test]
     fn lowered_nested_and_generic_closures_use_distinct_concrete_environments() {
         let source = "\
-define make of T with value as T giving function from () to T
-    give back taking giving value
+define make of T following Cloneable with value as T giving function from () to T
+    give back taking giving clone(value)
 end
 define main giving nothing
     remember whole_cb = make(42)

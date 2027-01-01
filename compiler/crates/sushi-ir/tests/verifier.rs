@@ -170,6 +170,26 @@ mod closure_verifier_tests {
         }
     }
 
+    fn zero_field(
+        index: usize,
+        variable: u32,
+        name: &str,
+        ownership: CaptureOwnership,
+    ) -> ClosureEnvironmentField {
+        ClosureEnvironmentField {
+            field_index: index,
+            variable: VariableId(NodeId::from_raw(variable)),
+            name: name.to_owned(),
+            ty: Type::Nothing,
+            ownership,
+            span: test_span(),
+            offset: 0,
+            size: 0,
+            align: 1,
+            requires_initialization: true,
+        }
+    }
+
     fn make_env(
         id: &str,
         closure_id: u32,
@@ -1087,5 +1107,278 @@ mod closure_verifier_tests {
         };
         let verification = verify_module(&module);
         assert!(verification.is_ok(), "{:?}", verification.errors);
+    }
+
+    #[test]
+    fn rejects_environment_operations_after_captured_field_move() {
+        let parent_id = "env_parent";
+        let child_id = "env_child";
+        let parent_def_id = "closure::env_parent";
+        let parent_body_name = "__sushi_closure_body__env_parent";
+
+        let mut parent = make_env(
+            parent_id,
+            200,
+            "main",
+            vec![whole_field(0, 1, "msg", CaptureOwnership::Owned)],
+        );
+        parent.nested_environments.push(child_id.to_owned());
+        let mut child = make_env(
+            child_id,
+            201,
+            "main",
+            vec![whole_field(0, 2, "msg", CaptureOwnership::Owned)],
+        );
+        child.parent_closure = Some(ClosureId(NodeId::from_raw(200)));
+        child.parent_environment = Some(parent_id.to_owned());
+        child.initialization.steps[0].source = ClosureInitializationSource::EnclosingField {
+            environment_id: parent_id.to_owned(),
+            closure_id: ClosureId(NodeId::from_raw(200)),
+            field_index: 0,
+        };
+        let parent_sig = FunctionSignature {
+            parameters: Vec::new(),
+            result: Type::Nothing,
+        };
+        let parent_def = make_def(
+            parent_def_id,
+            parent_id,
+            200,
+            "main",
+            parent_body_name,
+            parent_sig,
+        );
+
+        let mut body = FunctionBuilder::new(parent_body_name, Type::Nothing);
+        let _env = body.closure_environment_parameter(parent_def_id, parent_id);
+        body.terminate(Terminator::Return(None));
+
+        let mut main = FunctionBuilder::new("main", Type::Nothing);
+        let text = main.const_text("owned");
+        let parent_env = main.fresh_value();
+        main.emit(Instruction::ClosureEnvironmentCreate {
+            dest: parent_env,
+            environment: parent_id.to_owned(),
+        });
+        main.emit(Instruction::ClosureEnvironmentInitializeField {
+            environment: parent_env,
+            field_index: 0,
+            operation: ClosureCaptureOperation::Move,
+            source: ClosureCaptureSource::Value(text),
+        });
+        main.emit(Instruction::ClosureEnvironmentFinish {
+            environment: parent_env,
+        });
+        let child_env = main.fresh_value();
+        main.emit(Instruction::ClosureEnvironmentCreate {
+            dest: child_env,
+            environment: child_id.to_owned(),
+        });
+        main.emit(Instruction::ClosureEnvironmentInitializeField {
+            environment: child_env,
+            field_index: 0,
+            operation: ClosureCaptureOperation::Move,
+            source: ClosureCaptureSource::EnclosingField {
+                environment: parent_env,
+                field_index: 0,
+            },
+        });
+        let moved_env = main.fresh_value();
+        main.emit(Instruction::ClosureEnvironmentMove {
+            dest: moved_env,
+            environment: parent_env,
+        });
+        let closure = main.fresh_value();
+        main.emit(Instruction::ClosureConstruct {
+            dest: closure,
+            definition: parent_def_id.to_owned(),
+            environment: parent_env,
+        });
+        main.emit(Instruction::ClosureEnvironmentDrop {
+            environment: parent_env,
+        });
+        main.terminate(Terminator::Return(None));
+
+        let mut closure_environments = BTreeMap::new();
+        closure_environments.insert(parent_id.to_owned(), parent);
+        closure_environments.insert(child_id.to_owned(), child);
+        let mut closure_definitions = BTreeMap::new();
+        closure_definitions.insert(parent_def_id.to_owned(), parent_def);
+        let module = Module {
+            functions: vec![main.finish(), body.finish()],
+            closure_environments,
+            closure_definitions,
+            ..Module::default()
+        };
+        let joined = verify_module(&module).errors.join("\n");
+        assert!(
+            joined.contains("move of environment %v") && joined.contains("moved capture field 0"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("closure construction of environment %v")
+                && joined.contains("moved capture field 0"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("drop of environment %v") && joined.contains("moved capture field 0"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn zero_sized_captures_verify_initialization_finish_and_exactly_once_drop() {
+        let env_id = "env_zero";
+        let def_id = "closure::env_zero";
+        let body_name = "__sushi_closure_body__env_zero";
+        let env = make_env(
+            env_id,
+            300,
+            "main",
+            vec![
+                zero_field(0, 1, "first", CaptureOwnership::Copy),
+                zero_field(1, 2, "second", CaptureOwnership::Owned),
+            ],
+        );
+        let def = make_def(
+            def_id,
+            env_id,
+            300,
+            "main",
+            body_name,
+            FunctionSignature {
+                parameters: Vec::new(),
+                result: Type::Nothing,
+            },
+        );
+        let mut body = FunctionBuilder::new(body_name, Type::Nothing);
+        let _env_param = body.closure_environment_parameter(def_id, env_id);
+        body.terminate(Terminator::Return(None));
+
+        let mut main = FunctionBuilder::new("main_zero_ok", Type::Nothing);
+        let first = main.parameter(Type::Nothing);
+        let second = main.parameter(Type::Nothing);
+        let env_value = main.fresh_value();
+        main.emit(Instruction::ClosureEnvironmentCreate {
+            dest: env_value,
+            environment: env_id.to_owned(),
+        });
+        main.emit(Instruction::ClosureEnvironmentInitializeField {
+            environment: env_value,
+            field_index: 0,
+            operation: ClosureCaptureOperation::Copy,
+            source: ClosureCaptureSource::Value(first),
+        });
+        main.emit(Instruction::ClosureEnvironmentInitializeField {
+            environment: env_value,
+            field_index: 1,
+            operation: ClosureCaptureOperation::Move,
+            source: ClosureCaptureSource::Value(second),
+        });
+        main.emit(Instruction::ClosureEnvironmentFinish {
+            environment: env_value,
+        });
+        main.emit(Instruction::ClosureEnvironmentDrop {
+            environment: env_value,
+        });
+        main.terminate(Terminator::Return(None));
+
+        let mut closure_environments = BTreeMap::new();
+        closure_environments.insert(env_id.to_owned(), env.clone());
+        let mut closure_definitions = BTreeMap::new();
+        closure_definitions.insert(def_id.to_owned(), def);
+        let module = Module {
+            functions: vec![main.finish(), body.finish()],
+            closure_environments,
+            closure_definitions,
+            ..Module::default()
+        };
+        let verification = verify_module(&module);
+        assert!(verification.is_ok(), "{:?}", verification.errors);
+    }
+
+    #[test]
+    fn rejects_partial_init_and_double_drop_of_zero_sized_captures() {
+        let env_id = "env_zero_bad";
+        let env = make_env(
+            env_id,
+            310,
+            "main",
+            vec![
+                zero_field(0, 1, "first", CaptureOwnership::Copy),
+                zero_field(1, 2, "second", CaptureOwnership::Copy),
+            ],
+        );
+
+        let mut partial = FunctionBuilder::new("zero_partial", Type::Nothing);
+        let first = partial.parameter(Type::Nothing);
+        let env_value = partial.fresh_value();
+        partial.emit(Instruction::ClosureEnvironmentCreate {
+            dest: env_value,
+            environment: env_id.to_owned(),
+        });
+        partial.emit(Instruction::ClosureEnvironmentInitializeField {
+            environment: env_value,
+            field_index: 0,
+            operation: ClosureCaptureOperation::Copy,
+            source: ClosureCaptureSource::Value(first),
+        });
+        partial.emit(Instruction::ClosureEnvironmentFinish {
+            environment: env_value,
+        });
+        partial.emit(Instruction::ClosureEnvironmentDrop {
+            environment: env_value,
+        });
+        partial.terminate(Terminator::Return(None));
+
+        let mut double = FunctionBuilder::new("zero_double", Type::Nothing);
+        let a = double.parameter(Type::Nothing);
+        let b = double.parameter(Type::Nothing);
+        let env_value = double.fresh_value();
+        double.emit(Instruction::ClosureEnvironmentCreate {
+            dest: env_value,
+            environment: env_id.to_owned(),
+        });
+        double.emit(Instruction::ClosureEnvironmentInitializeField {
+            environment: env_value,
+            field_index: 0,
+            operation: ClosureCaptureOperation::Copy,
+            source: ClosureCaptureSource::Value(a),
+        });
+        double.emit(Instruction::ClosureEnvironmentInitializeField {
+            environment: env_value,
+            field_index: 1,
+            operation: ClosureCaptureOperation::Copy,
+            source: ClosureCaptureSource::Value(b),
+        });
+        double.emit(Instruction::ClosureEnvironmentFinish {
+            environment: env_value,
+        });
+        double.emit(Instruction::ClosureEnvironmentDrop {
+            environment: env_value,
+        });
+        double.emit(Instruction::ClosureEnvironmentDrop {
+            environment: env_value,
+        });
+        double.terminate(Terminator::Return(None));
+
+        let mut closure_environments = BTreeMap::new();
+        closure_environments.insert(env_id.to_owned(), env);
+        let module = Module {
+            functions: vec![partial.finish(), double.finish()],
+            closure_environments,
+            closure_definitions: BTreeMap::new(),
+            ..Module::default()
+        };
+        let joined = verify_module(&module).errors.join("\n");
+        assert!(
+            joined.contains("finish of partially initialized environment"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("drop of partially initialized environment"),
+            "{joined}"
+        );
+        assert!(joined.contains("double drop of environment"), "{joined}");
     }
 }
